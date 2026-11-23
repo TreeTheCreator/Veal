@@ -180,6 +180,13 @@ fn snapshot(sys: &mut System) -> Vec<Proc> {
 
 /// Starts the poller thread. Idle (no panes) ticks skip the refresh.
 pub fn start(registry: Arc<PtyRegistry>, sink: impl Fn(PaneAgent) + Send + 'static) {
+    // Kept in the registry too: a client that attaches later needs the answer,
+    // and `tick` only reports changes.
+    let noted = Arc::clone(&registry);
+    let sink = move |a: PaneAgent| {
+        noted.note_agent(a.id, a.agent.clone());
+        sink(a);
+    };
     std::thread::Builder::new()
         .name("veal-agents".into())
         .spawn(move || {
@@ -196,8 +203,8 @@ pub fn start(registry: Arc<PtyRegistry>, sink: impl Fn(PaneAgent) + Send + 'stat
                     let table = snapshot(&mut sys);
                     if cfg!(debug_assertions) {
                         let ms = t.elapsed().as_secs_f64() * 1000.0;
-                        if ms > 10.0 {
-                            eprintln!("[agents] refresh {} procs in {ms:.1} ms", table.len());
+                        if ms > 50.0 {
+                            crate::vlog!("[agents] refresh {} procs in {ms:.1} ms", table.len());
                         }
                     }
                     tick(&table, &panes, &mut last, &sink);
@@ -345,6 +352,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     shell: Some(shell.into()),
+                    env_overlay: None,
                 },
                 move |id| {
                     let _ = tx.send(id);

@@ -2,6 +2,12 @@
 //! on Tauri, so all of it can run without a window.
 
 pub mod agents;
+pub mod client;
+pub mod log;
+pub mod pipe;
+pub mod protocol;
 pub mod proxy;
 pub mod pty;
+pub mod session;
 pub mod sysproxy;
+pub mod userenv;

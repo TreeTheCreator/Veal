@@ -1,109 +1,46 @@
 //! PTY plumbing: one real shell process per pane, driven by portable-pty.
 //!
-//! Design: no async runtime. portable-pty is blocking, so each pane owns two
-//! `std::thread`s — a reader that pumps raw bytes to the frontend and a waiter
-//! that blocks on `child.wait()`. The waiter is what tears the pane down: on
-//! Windows the ConPTY reader only sees EOF once the pseudoconsole is closed,
-//! which happens when we drop the master, so "child exited" has to be observed
-//! independently of the byte stream.
+//! Design: no async runtime. portable-pty is blocking, so each pane owns
+//! `std::thread`s: a reader that pumps raw bytes into its `Session`, a waiter
+//! that blocks on `child.wait()`, and one that writes query answers. The waiter
+//! is what tears the pane down: on Windows the ConPTY reader only sees EOF once
+//! the pseudoconsole is closed, which happens when we drop the master, so "child
+//! exited" has to be observed independently of the byte stream.
 //!
-//! Output is pulled, not pushed (plan-15): the reader appends to a per-pane
-//! `Outbox`, signals the frontend once per idle-to-busy edge, and the
-//! frontend drains with `take` at its own pace. Above `OUTBOX_CAP` the reader
-//! blocks, which blocks the child: backpressure, as a terminal that is not
-//! being read applies it.
+//! Output is pulled, not pushed (plan-15): the reader feeds the session, which
+//! signals a client once per idle-to-busy edge, and the client drains with
+//! `take` at its own pace. Reading never blocks (plan-19): the child is limited
+//! only by the emulator, and a client that falls behind gets a snapshot.
 //!
 //! The registry is Tauri-agnostic (callbacks instead of channels/events) so it
 //! can be exercised from `cargo test` without a webview.
 
+use crate::session::{Attached, ClientId, Notify, Session, Taken};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 /// Bytes per `read()` on the PTY master.
 const READ_BUF: usize = 16 * 1024;
 
-/// Unfetched bytes a pane may hold before its reader stops reading. An agent
-/// redraw is tens of KB; this is seconds of the heaviest flood.
-pub const OUTBOX_CAP: usize = 1024 * 1024;
+/// The client `spawn_with_env` attaches before the shell starts, the one
+/// `take` reads for. It answers queries, as xterm always has.
+const FIRST_CLIENT: ClientId = 0;
 
-/// Bytes read from the PTY that the frontend has not fetched yet.
-#[derive(Default)]
-struct Outbox {
-    buf: Vec<u8>,
-    /// A data-ready signal is outstanding: the frontend will drain, so no
-    /// further signal is needed until it has.
-    notified: bool,
-    /// The reader hit EOF; nothing more will ever be appended.
-    eof: bool,
-}
+/// Sessions that may run at once. Mirrors `PANE_CAP` in src/layout/tree.ts,
+/// and a test holds the two together: no client can make a fifth (plan-19).
+pub const MAX_SESSIONS: usize = 4;
 
-/// One pane's outbox plus the flags that release a reader waiting at the cap.
-#[derive(Default)]
-struct Shared {
-    out: Mutex<Outbox>,
-    drained: Condvar,
-    /// The frontend gave the pane up (`kill`): discard, never block.
-    closed: AtomicBool,
-    /// The child exited: the waiter must not be held up by a full outbox.
-    exited: AtomicBool,
-}
+/// How long an answer a client left owing waits for that client's own answer,
+/// which a page reload can leave in flight.
+const OWED_GRACE: Duration = Duration::from_millis(250);
 
-impl Shared {
-    /// Append `bytes` unless the pane is closed; block while the outbox is
-    /// full and the child is alive. Returns whether the frontend needs a
-    /// data-ready signal.
-    fn push(&self, bytes: &[u8]) -> bool {
-        if self.closed.load(Ordering::Relaxed) {
-            return false;
-        }
-        let mut o = self.out.lock().unwrap_or_else(|p| p.into_inner());
-        while o.buf.len() >= OUTBOX_CAP
-            && !self.exited.load(Ordering::Relaxed)
-            && !self.closed.load(Ordering::Relaxed)
-        {
-            o = self.drained.wait(o).unwrap_or_else(|p| p.into_inner());
-        }
-        // Woken by close or exit with the outbox still full: drop the bytes.
-        if self.closed.load(Ordering::Relaxed) || o.buf.len() >= OUTBOX_CAP {
-            return false;
-        }
-        o.buf.extend_from_slice(bytes);
-        let signal = !o.notified;
-        o.notified = true;
-        signal
-    }
-
-    /// Hand the frontend everything so far. Clears `notified` under the same
-    /// lock `push` sets it, so an append after this take always signals.
-    /// Returns `(bytes, finished)`; finished means EOF was reached.
-    fn take(&self) -> (Vec<u8>, bool) {
-        let mut o = self.out.lock().unwrap_or_else(|p| p.into_inner());
-        let bytes = std::mem::take(&mut o.buf);
-        o.notified = false;
-        let finished = o.eof;
-        drop(o);
-        self.drained.notify_all();
-        (bytes, finished)
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.drained.notify_all();
-    }
-
-    fn exit(&self) {
-        self.exited.store(true, Ordering::Relaxed);
-        self.drained.notify_all();
-    }
-
-    fn set_eof(&self) {
-        self.out.lock().unwrap_or_else(|p| p.into_inner()).eof = true;
-    }
-}
+/// Runs with the pane id when a client's queue goes from empty to non-empty.
+pub type DataReady = Arc<dyn Fn(u32) + Send + Sync>;
 
 pub struct SpawnOptions {
     pub cwd: String,
@@ -111,6 +48,10 @@ pub struct SpawnOptions {
     pub rows: u16,
     /// Explicit shell/program. `None` picks the platform default.
     pub shell: Option<String>,
+    /// Set after the fresh user environment and before Veal's own variables.
+    /// A dev build sends its whole environment, so a dev shell's variables
+    /// still reach its panes (plan-19 5.3).
+    pub env_overlay: Option<Vec<(String, String)>>,
 }
 
 struct PtyHandle {
@@ -118,21 +59,55 @@ struct PtyHandle {
     /// Its own lock (plan-12): a write blocks when the child stops reading
     /// its pipe, and that must not hold `panes` against every other pane.
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Input and query answers, in order, for the pane's writer thread. A
+    /// caller never waits on a child that has stopped reading (plan-19 D9).
+    input: mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     /// The shell's pid; agent detection walks its descendants.
     pid: Option<u32>,
-    shared: Arc<Shared>,
+    session: Arc<Session>,
 }
+
+struct Entry {
+    session: Arc<Session>,
+    /// The name a client knows this session by, stable across page reloads.
+    key: String,
+    /// Opened by key: its pane shows the final screen and code on every reload,
+    /// so the tombstone stays until the pane closes (`kill`) or has no pane (`forget`).
+    named: bool,
+    cwd: String,
+    /// The last answer from agent detection, for a client attaching later:
+    /// the poller itself only reports changes.
+    agent: Option<String>,
+}
+
+/// What `open` hands a client.
+#[derive(Debug, PartialEq)]
+pub struct Opened {
+    pub id: u32,
+    pub client: ClientId,
+    /// Set if the child had already exited: a tombstone, showing its last screen.
+    pub exit: Option<Option<i32>>,
+    pub agent: Option<String>,
+}
+
+pub use crate::protocol::SessionInfo;
 
 #[derive(Default)]
 pub struct PtyRegistry {
     next_id: AtomicU32,
     panes: Mutex<HashMap<u32, PtyHandle>>,
-    /// Outboxes outlive their handles: a shell that exits at once still has
-    /// output the frontend has not fetched. An entry leaves when the
-    /// frontend has taken everything after EOF, or when it kills the pane.
-    outboxes: Mutex<HashMap<u32, Arc<Shared>>>,
+    /// Held across `open`, so two opens of one key cannot both spawn.
+    opening: Mutex<()>,
+    /// Sessions outlive their handles: a shell that exits at once still has
+    /// output nobody has fetched. An entry leaves when its last client has
+    /// taken everything after EOF, or when it is killed or forgotten.
+    sessions: Mutex<HashMap<u32, Entry>>,
+    /// The last theme a client reported, for sessions started after it.
+    theme: Mutex<Option<Theme>>,
 }
+
+type Theme = ((u8, u8, u8), (u8, u8, u8));
 
 fn no_pty(id: u32) -> String {
     format!("no pty {id}")
@@ -154,6 +129,17 @@ fn on_path(program: &str) -> bool {
     std::env::split_paths(&path).any(|d| {
         d.join(program).is_file() || (cfg!(windows) && d.join(format!("{program}.exe")).is_file())
     })
+}
+
+/// Undo an inherited "ignore Ctrl+C" (plan-19). Windows passes that setting
+/// from parent to child, so a daemon started by a process that ignores Ctrl+C
+/// would hand it to every shell, and Ctrl+C would stop nothing in any pane.
+/// The daemon calls this once at start; the shells inherit the fix.
+pub fn allow_ctrl_c() {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
 }
 
 /// Platform default shell. Windows: `pwsh.exe` if it is on PATH, else
@@ -189,24 +175,168 @@ impl PtyRegistry {
     pub fn spawn(
         self: &Arc<Self>,
         opts: SpawnOptions,
-        on_data_ready: impl FnMut(u32) + Send + 'static,
+        on_data_ready: impl Fn(u32) + Send + Sync + 'static,
         on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
     ) -> Result<u32, String> {
         self.spawn_with_env(opts, Vec::new(), on_data_ready, on_exit)
     }
 
-    /// Spawn a shell. `on_data_ready` runs on the reader thread when the
-    /// outbox goes from empty to non-empty (the frontend then `take`s until it
-    /// is empty again); `on_exit` runs exactly once, after the handle has been
-    /// removed from the registry, with the pane id and exit code (`None` if it
-    /// could not be read).
+    /// Spawn a shell with a client attached from its first byte. `on_data_ready`
+    /// runs when that client's queue goes from empty to non-empty (it then
+    /// `take`s until empty); `on_exit` runs exactly once, after the handle has
+    /// been removed from the registry, with the pane id and exit code (`None`
+    /// if it could not be read).
     /// `env` is set on top of the inherited environment: the proxy
     /// variables `pty_spawn` resolved from the proxy mode (plan-18).
     pub fn spawn_with_env(
         self: &Arc<Self>,
         opts: SpawnOptions,
         env: Vec<(String, String)>,
-        mut on_data_ready: impl FnMut(u32) + Send + 'static,
+        on_data_ready: impl Fn(u32) + Send + Sync + 'static,
+        on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
+    ) -> Result<u32, String> {
+        self.start(None, opts, env, Some(Arc::new(on_data_ready)), on_exit)
+    }
+
+    /// Spawn a shell with nobody attached: the session answers its queries
+    /// until a client attaches.
+    pub fn spawn_detached(
+        self: &Arc<Self>,
+        opts: SpawnOptions,
+        env: Vec<(String, String)>,
+        on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
+    ) -> Result<u32, String> {
+        self.start(None, opts, env, None, on_exit)
+    }
+
+    /// Attach to the session called `key`, if there is one, sized as the client
+    /// is. Its first take is a snapshot. This is the cheap half of `open`: it
+    /// lets a caller skip work that only a spawn needs.
+    pub fn attach_key(&self, key: &str, cols: u16, rows: u16, on_data_ready: DataReady) -> Option<Opened> {
+        self.attach_key_as(key, cols, rows, true, true, on_data_ready)
+    }
+
+    /// `attach_key` for any client: only a controller sets the size, and only a
+    /// responder answers queries (plan-19 section 3).
+    pub fn attach_key_as(
+        &self,
+        key: &str,
+        cols: u16,
+        rows: u16,
+        responder: bool,
+        controller: bool,
+        on_data_ready: DataReady,
+    ) -> Option<Opened> {
+        let (id, session, agent) = {
+            let sessions = self.sessions.lock().unwrap();
+            let (id, e) = sessions.iter().find(|(_, e)| e.key == key)?;
+            (*id, Arc::clone(&e.session), e.agent.clone())
+        };
+        if let Some(h) = self.panes.lock().unwrap().get(&id).filter(|_| controller) {
+            // A repaint is not free, and the same size would not need one.
+            if h.master.get_size().map_or(true, |s| s.cols != cols || s.rows != rows) {
+                session.resize(cols, rows);
+                let _ = h.master.resize(size(cols, rows));
+            }
+        }
+        let attached = session.attach(responder, Arc::new(move || on_data_ready(id)));
+        self.send_owed(id, &session);
+        Some(Opened { id, client: attached.client, exit: attached.exit, agent })
+    }
+
+    /// Attach to the session called `key`, or spawn it. Idempotent, so React's
+    /// double effect and two racing panes cannot make a second shell.
+    pub fn open(
+        self: &Arc<Self>,
+        key: &str,
+        opts: SpawnOptions,
+        env: Vec<(String, String)>,
+        on_data_ready: DataReady,
+        on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
+    ) -> Result<Opened, String> {
+        let _one_at_a_time = self.opening.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(opened) = self.attach_key(key, opts.cols, opts.rows, Arc::clone(&on_data_ready)) {
+            return Ok(opened);
+        }
+        let live = self.sessions.lock().unwrap().values().filter(|e| e.session.exit().is_none()).count();
+        if live >= MAX_SESSIONS {
+            return Err(format!("already running {MAX_SESSIONS} terminals"));
+        }
+        let id = self.start(Some(key.to_string()), opts, env, Some(on_data_ready), on_exit)?;
+        Ok(Opened { id, client: FIRST_CLIENT, exit: None, agent: None })
+    }
+
+    /// Every session, running or exited, oldest first.
+    pub fn list(&self) -> Vec<SessionInfo> {
+        let sessions = self.sessions.lock().unwrap();
+        let mut rows: Vec<_> = sessions.iter().collect();
+        rows.sort_unstable_by_key(|(id, _)| **id);
+        rows.into_iter()
+            .map(|(_, e)| {
+                let exit = e.session.exit();
+                SessionInfo { key: e.key.clone(), cwd: e.cwd.clone(), exited: exit.is_some(), code: exit.flatten() }
+            })
+            .collect()
+    }
+
+    fn id_of(&self, key: &str) -> Option<u32> {
+        self.sessions.lock().unwrap().iter().find(|(_, e)| e.key == key).map(|(id, _)| *id)
+    }
+
+    /// `kill`, for a client that knows the name. A key that is gone is fine.
+    pub fn kill_key(&self, key: &str) -> Result<(), String> {
+        self.id_of(key).map_or(Ok(()), |id| self.kill(id))
+    }
+
+    /// `forget`, for a client that knows the name.
+    pub fn forget_key(&self, key: &str) {
+        if let Some(id) = self.id_of(key) {
+            self.forget(id);
+        }
+    }
+
+    /// The page went away with no chance to say so: every client is gone, and
+    /// every shell keeps running.
+    pub fn detach_all(&self) {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().iter().map(|(id, e)| (*id, Arc::clone(&e.session))).collect();
+        for (id, session) in sessions {
+            session.detach_all();
+            self.send_owed(id, &session);
+        }
+    }
+
+    /// Off this thread, like every other answer: the child may not be reading.
+    /// After `OWED_GRACE`, in which the old page's own answer may still land.
+    fn send_owed(&self, id: u32, session: &Arc<Session>) {
+        if !session.owes() {
+            return;
+        }
+        let writer = self.panes.lock().unwrap().get(&id).map(|h| Arc::clone(&h.writer));
+        let Some(writer) = writer else { return };
+        let session = Arc::clone(session);
+        let _ = thread::Builder::new().name(format!("pty-{id}-owed")).spawn(move || {
+            thread::sleep(OWED_GRACE);
+            let owed = session.take_owed();
+            if !owed.is_empty() {
+                let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = w.write_all(&owed).and_then(|()| w.flush());
+            }
+        });
+    }
+
+    /// Agent detection's latest answer for a pane.
+    pub fn note_agent(&self, id: u32, agent: Option<String>) {
+        if let Some(e) = self.sessions.lock().unwrap().get_mut(&id) {
+            e.agent = agent;
+        }
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        key: Option<String>,
+        opts: SpawnOptions,
+        env: Vec<(String, String)>,
+        first_client: Option<DataReady>,
         on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
     ) -> Result<u32, String> {
         // Windows shells silently fall back to the profile directory when the
@@ -223,6 +353,21 @@ impl PtyRegistry {
 
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(&opts.cwd);
+        // A fresh environment, not this process's: a long-lived daemon would
+        // otherwise hand new panes the PATH from when it started.
+        match crate::userenv::fresh() {
+            Some(vars) => {
+                cmd.env_clear();
+                for (k, v) in vars {
+                    cmd.env(k, v);
+                }
+            }
+            None if cfg!(windows) => crate::vlog!("[pty] no fresh environment; inheriting"),
+            None => {}
+        }
+        for (k, v) in opts.env_overlay.iter().flatten() {
+            cmd.env(k, v);
+        }
         // Ignored by ConPTY; required on unix so the shell knows it has a real terminal.
         cmd.env("TERM", "xterm-256color");
         // Tells the `veal` launchers not to exit this shell after launching.
@@ -241,27 +386,64 @@ impl PtyRegistry {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
         let killer = child.clone_killer();
         let pid = child.process_id();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let shared = Arc::new(Shared::default());
-        self.outboxes.lock().unwrap().insert(id, Arc::clone(&shared));
+        let session = Arc::new(Session::new(opts.cols, opts.rows));
+        if let Some(notify) = first_client {
+            session.first_client(Arc::new(move || notify(id)));
+        }
+        self.sessions.lock().unwrap().insert(
+            id,
+            Entry {
+                session: Arc::clone(&session),
+                named: key.is_some(),
+                key: key.unwrap_or_else(|| format!("pane-{id}")),
+                cwd: opts.cwd.clone(),
+                agent: None,
+            },
+        );
+        // Holds the writer only weakly, so the handle still decides when it closes.
+        let reply_writer = Arc::downgrade(&writer);
+        // Query answers and input leave the caller's thread: a child that has
+        // stopped reading would block the write, and neither the reader nor a
+        // client connection may stop. Ends when the handle and the reader have
+        // both dropped their senders, or the writer is gone.
+        let (replies, reply_queue) = mpsc::channel::<Vec<u8>>();
         self.panes.lock().unwrap().insert(
             id,
             PtyHandle {
                 master: pair.master,
-                writer: Arc::new(Mutex::new(writer)),
+                writer,
+                input: replies.clone(),
                 killer,
                 pid,
-                shared: Arc::clone(&shared),
+                session: Arc::clone(&session),
             },
         );
+        if let Some(theme) = *self.theme.lock().unwrap() {
+            session.set_theme(theme.0, theme.1);
+        }
 
-        // Either thread failing to start (plan-16) must not leave a pane
+        // Any thread failing to start (plan-16) must not leave a pane
         // registered with a live child and nobody to reap it.
-        let reader_shared = Arc::clone(&shared);
+        thread::Builder::new()
+            .name(format!("pty-{id}-reply"))
+            .spawn(move || {
+                for reply in reply_queue {
+                    let Some(writer) = reply_writer.upgrade() else { break };
+                    let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = w.write_all(&reply).and_then(|()| w.flush());
+                }
+            })
+            .map_err(|e| {
+                self.undo_spawn(id);
+                format!("spawn reply thread: {e}")
+            })?;
+
+        let reader_session = Arc::clone(&session);
         thread::Builder::new()
             .name(format!("pty-{id}-read"))
             .spawn(move || {
@@ -273,15 +455,16 @@ impl PtyRegistry {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             // Always read to EOF: on Windows ClosePseudoConsole
-                            // waits for the pipe to drain. `push` discards
-                            // once the pane is closed.
-                            if reader_shared.push(&buf[..n]) {
-                                on_data_ready(id);
+                            // waits for the pipe to drain. `feed` discards
+                            // once the session is closed.
+                            let reply = reader_session.feed(&buf[..n]);
+                            if !reply.is_empty() {
+                                let _ = replies.send(reply);
                             }
                             if cfg!(debug_assertions) {
                                 bytes += n;
                                 if window.elapsed().as_secs() >= 1 {
-                                    eprintln!("[pty {id}] {} KB/s read", bytes / 1024);
+                                    crate::vlog!("[pty {id}] {} KB/s read", bytes / 1024);
                                     bytes = 0;
                                     window = std::time::Instant::now();
                                 }
@@ -289,7 +472,7 @@ impl PtyRegistry {
                         }
                     }
                 }
-                reader_shared.set_eof();
+                reader_session.set_eof();
             })
             .map_err(|e| {
                 self.undo_spawn(id);
@@ -301,9 +484,7 @@ impl PtyRegistry {
             .name(format!("pty-{id}-wait"))
             .spawn(move || {
                 let code = child.wait().ok().map(|s| s.exit_code() as i32);
-                // Release a reader waiting at the cap before the drop below:
-                // ClosePseudoConsole needs the reader to reach EOF.
-                shared.exit();
+                session.set_exit(code);
                 // Drop the handle outside the lock: on Windows this is
                 // ClosePseudoConsole, which blocks until output is drained.
                 let handle = registry.panes.lock().unwrap().remove(&id);
@@ -319,82 +500,166 @@ impl PtyRegistry {
     }
 
     /// Takes a half-spawned pane back: kill the child, forget the handle
-    /// and the outbox. A reader that did start ends at EOF once the master
+    /// and the session. A reader that did start ends at EOF once the master
     /// drops with the handle.
     fn undo_spawn(&self, id: u32) {
-        if let Some(s) = self.outboxes.lock().unwrap().remove(&id) {
-            s.close();
+        if let Some(e) = self.sessions.lock().unwrap().remove(&id) {
+            e.session.close();
         }
         if let Some(mut h) = self.panes.lock().unwrap().remove(&id) {
             let _ = h.killer.kill();
         }
     }
 
-    /// Everything read since the last take. Empty for an unknown id: the
-    /// pane is gone and fully drained, which is not an error for a drain
-    /// loop. The outbox is dropped once EOF has been reached and taken.
+    fn session(&self, id: u32) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().get(&id).map(|e| Arc::clone(&e.session))
+    }
+
+    /// Everything since the first client's last take.
     pub fn take(&self, id: u32) -> Vec<u8> {
-        let shared = {
-            let outboxes = self.outboxes.lock().unwrap();
-            match outboxes.get(&id) {
-                Some(s) => Arc::clone(s),
-                None => return Vec::new(),
+        self.take_from(id, FIRST_CLIENT)
+    }
+
+    /// Everything since this client's last take, or a snapshot if it owes one.
+    /// Empty for an unknown id or client: it is gone and fully drained, which
+    /// is not an error for a drain loop. A session with no key goes once EOF has
+    /// been reached and its last client has taken it all.
+    pub fn take_from(&self, id: u32, client: ClientId) -> Vec<u8> {
+        self.take_taken(id, client).bytes
+    }
+
+    /// `take_from`, saying whether the bytes are a snapshot (plan-19 D8).
+    pub fn take_taken(&self, id: u32, client: ClientId) -> Taken {
+        let Some(session) = self.session(id) else {
+            return Taken { bytes: Vec::new(), snapshot: false, finished: false };
+        };
+        let taken = session.take(client);
+        if taken.finished {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.get(&id).is_some_and(|e| !e.named) {
+                sessions.remove(&id);
             }
-        };
-        let (bytes, finished) = shared.take();
-        if finished && bytes.is_empty() {
-            self.outboxes.lock().unwrap().remove(&id);
         }
-        bytes
+        taken
     }
 
-    /// Writes to the child. The registry lock is held only to find the
-    /// writer; the I/O itself happens under the pane's own lock.
+    /// This client's next take is a snapshot.
+    pub fn resync(&self, id: u32, client: ClientId) {
+        if let Some(session) = self.session(id) {
+            session.resync(client);
+        }
+    }
+
+    /// The key a session is known by.
+    pub fn key_of(&self, id: u32) -> Option<String> {
+        self.sessions.lock().unwrap().get(&id).map(|e| e.key.clone())
+    }
+
+    /// The id a key's session has now.
+    pub fn id_for(&self, key: &str) -> Option<u32> {
+        self.id_of(key)
+    }
+
+    /// Sessions whose child is still running.
+    pub fn live_count(&self) -> usize {
+        self.sessions.lock().unwrap().values().filter(|e| e.session.exit().is_none()).count()
+    }
+
+    /// The detected agent of every session whose child is still running.
+    pub fn agents(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| e.session.exit().is_none())
+            .filter_map(|e| e.agent.clone())
+            .collect()
+    }
+
+    /// The colours OSC 10/11 report while no responder is attached, for every
+    /// session now and every one started later.
+    pub fn set_theme_all(&self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        *self.theme.lock().unwrap() = Some((fg, bg));
+        for e in self.sessions.lock().unwrap().values() {
+            e.session.set_theme(fg, bg);
+        }
+    }
+
+    /// A client's first take is a snapshot, so it picks up exactly where the
+    /// stream is. On an exited session this is how the tombstone gets seen.
+    pub fn attach(&self, id: u32, responder: bool, notify: Notify) -> Result<Attached, String> {
+        let session = self.session(id).ok_or_else(|| no_pty(id))?;
+        let attached = session.attach(responder, notify);
+        self.send_owed(id, &session);
+        Ok(attached)
+    }
+
+    /// The shell keeps running. Idempotent, like `kill`.
+    pub fn detach(&self, id: u32, client: ClientId) {
+        if let Some(session) = self.session(id) {
+            session.detach(client);
+            self.send_owed(id, &session);
+        }
+    }
+
+    /// Drop a tombstone nobody is going to attach to. A live session has to be
+    /// killed; this leaves it alone.
+    pub fn forget(&self, id: u32) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(&id).is_some_and(|e| e.session.exit().is_some()) {
+            if let Some(e) = sessions.remove(&id) {
+                e.session.close();
+            }
+        }
+    }
+
+    /// Queues bytes for the child, whole and in order. Never blocks: the pane's
+    /// writer thread does the I/O (plan-19 D9).
     pub fn write(&self, id: u32, data: &[u8]) -> Result<(), String> {
-        let writer = {
-            let panes = self.panes.lock().unwrap();
-            Arc::clone(&panes.get(&id).ok_or_else(|| no_pty(id))?.writer)
-        };
-        let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
-        w.write_all(data).map_err(|e| e.to_string())?;
-        w.flush().map_err(|e| e.to_string())
+        let panes = self.panes.lock().unwrap();
+        let h = panes.get(&id).ok_or_else(|| no_pty(id))?;
+        h.session.note_input(data);
+        h.input.send(data.to_vec()).map_err(|_| no_pty(id))
     }
 
+    /// The emulator goes first: whatever the child draws after the resize has
+    /// to land on a grid of the new size.
     pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String> {
         let panes = self.panes.lock().unwrap();
         let h = panes.get(&id).ok_or_else(|| no_pty(id))?;
+        h.session.resize(cols, rows);
         h.master.resize(size(cols, rows)).map_err(|e| e.to_string())
     }
 
     /// Terminate the child. Idempotent: an unknown id is not an error, because
     /// the waiter thread may already have removed it. Cleanup and the exit
     /// callback still happen on the waiter thread.
-    /// The frontend is done with the pane: its outbox is dropped and the
-    /// reader discards from here on, so a full outbox can never hold up
-    /// the child's teardown.
+    /// Nobody wants the pane any more, so the session goes now and the reader
+    /// discards from here on.
     pub fn kill(&self, id: u32) -> Result<(), String> {
-        if let Some(s) = self.outboxes.lock().unwrap().remove(&id) {
-            s.close();
+        if let Some(e) = self.sessions.lock().unwrap().remove(&id) {
+            e.session.close();
         }
         let mut panes = self.panes.lock().unwrap();
         if let Some(h) = panes.get_mut(&id) {
-            h.killer.kill().map_err(|e| e.to_string())?;
+            // Not checked: portable-pty 0.9's Windows killer returns `Err` when
+            // TerminateProcess succeeds and `Ok` when it fails.
+            let _ = h.killer.kill();
         }
         Ok(())
     }
 
     /// Kill every registered child. Used on window close so no shells or
-    /// agents outlive the app, and at boot (plan-16) so a reloaded page does
-    /// not leave its predecessor's shells running. Nothing will fetch the
-    /// outboxes, so they go too.
+    /// agents outlive the app. Nothing will fetch from the sessions, so they
+    /// go too.
     pub fn kill_all(&self) {
-        let outboxes: Vec<_> = self.outboxes.lock().unwrap().drain().map(|(_, s)| s).collect();
-        for s in outboxes {
-            s.close();
+        let sessions: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, e)| e).collect();
+        for e in sessions {
+            e.session.close();
         }
         let mut panes = self.panes.lock().unwrap();
         for h in panes.values_mut() {
-            h.shared.close();
+            h.session.close();
             let _ = h.killer.kill();
         }
     }
@@ -427,7 +692,7 @@ mod tests {
         }
     }
 
-    /// Drain the pane's outbox into `acc` until `pred` matches or `timeout`
+    /// Drain the pane's first client into `acc` until `pred` matches or `timeout`
     /// passes. `ready` carries the data-ready signals; a take happens after
     /// each one, and on a short tick regardless.
     fn read_until(
@@ -451,75 +716,129 @@ mod tests {
         }
     }
 
-    // ---- Outbox / Shared: the pull protocol without a PTY ----
-
-    #[test]
-    fn push_signals_once_until_taken() {
-        let s = Shared::default();
-        assert!(s.push(b"a"), "first push after empty signals");
-        assert!(!s.push(b"b"), "outbox already announced");
-        assert_eq!(s.take(), (b"ab".to_vec(), false));
-        assert!(s.push(b"c"), "take cleared the signal");
-        assert_eq!(s.take(), (b"c".to_vec(), false));
-        assert_eq!(s.take(), (Vec::new(), false));
-    }
-
-    #[test]
-    fn push_blocks_at_cap_until_take() {
-        let s = Arc::new(Shared::default());
-        s.push(&vec![0u8; OUTBOX_CAP]);
-        let (tx, rx) = mpsc::channel();
-        let s2 = Arc::clone(&s);
-        thread::spawn(move || {
-            let signalled = s2.push(b"late");
-            let _ = tx.send(signalled);
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_millis(200)).is_err(),
-            "push must block while the outbox is full"
-        );
-        let (bytes, _) = s.take();
-        assert_eq!(bytes.len(), OUTBOX_CAP);
-        // Released: the blocked push lands and, the outbox having been
-        // emptied by the take, signals again.
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
-        assert_eq!(s.take().0, b"late".to_vec());
-    }
-
-    #[test]
-    fn close_releases_a_blocked_push_and_discards() {
-        let s = Arc::new(Shared::default());
-        s.push(&vec![0u8; OUTBOX_CAP]);
-        let (tx, rx) = mpsc::channel();
-        let s2 = Arc::clone(&s);
-        thread::spawn(move || {
-            let _ = tx.send(s2.push(b"x"));
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        s.close();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(false));
-        assert!(!s.push(b"y"), "closed: nothing is buffered");
-        assert_eq!(s.take().0.len(), OUTBOX_CAP, "what was buffered before close stays");
-    }
-
-    #[test]
-    fn exit_releases_a_blocked_push_without_closing() {
-        let s = Arc::new(Shared::default());
-        s.push(&vec![0u8; OUTBOX_CAP]);
-        let s2 = Arc::clone(&s);
-        let t = thread::spawn(move || s2.push(b"x"));
-        s.exit();
-        assert!(!t.join().unwrap(), "full at exit: the bytes are dropped");
-        s.take();
-        assert!(s.push(b"after"), "below the cap, an exited pane still buffers");
-        s.set_eof();
-        assert_eq!(s.take(), (b"after".to_vec(), true));
-    }
-
     #[test]
     fn take_of_unknown_id_is_empty() {
         let registry = PtyRegistry::default();
         assert!(registry.take(9).is_empty());
+    }
+
+    fn temp_opts() -> SpawnOptions {
+        SpawnOptions {
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            shell: Some(echo_shell()),
+            env_overlay: None,
+        }
+    }
+
+    /// Drains a client until `pred` matches or `timeout` passes.
+    fn drain_until(
+        registry: &PtyRegistry,
+        id: u32,
+        client: ClientId,
+        acc: &mut Vec<u8>,
+        timeout: Duration,
+        pred: impl Fn(&str) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            acc.extend(registry.take_from(id, client));
+            if pred(&String::from_utf8_lossy(acc)) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Nobody plays terminal in this test. ConPTY's opening query stalls the
+    /// shell unless the session answers it, so a prompt proves that it did.
+    #[test]
+    fn a_shell_starts_with_nobody_attached_and_restores_on_attach() {
+        let registry = Arc::new(PtyRegistry::default());
+        let (exit_tx, exit_rx) = mpsc::channel::<Option<i32>>();
+        let id = registry
+            .spawn_detached(temp_opts(), Vec::new(), move |_, code| {
+                let _ = exit_tx.send(code);
+            })
+            .expect("spawn");
+        thread::sleep(Duration::from_millis(1500));
+
+        let attached = registry.attach(id, true, Arc::new(|| {})).expect("attach");
+        assert_eq!(attached.exit, None);
+        let mut out = Vec::new();
+        let prompted = drain_until(&registry, id, attached.client, &mut out, Duration::from_secs(10), |s| {
+            s.contains('>') || s.contains('$')
+        });
+        assert!(prompted, "no prompt in the snapshot: {:?}", String::from_utf8_lossy(&out));
+        assert!(out.starts_with(b"\x1bc"), "the first bytes are a snapshot");
+
+        registry.write(id, b"echo veal-ok\r\n").unwrap();
+        let echoed = drain_until(&registry, id, attached.client, &mut out, Duration::from_secs(10), |s| {
+            s.matches("veal-ok").count() >= 2
+        });
+        assert!(echoed, "no echo after attach: {:?}", String::from_utf8_lossy(&out));
+
+        registry.write(id, b"exit\r\n").unwrap();
+        assert_eq!(exit_rx.recv_timeout(Duration::from_secs(10)), Ok(Some(0)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.session(id).is_some() {
+            registry.take_from(id, attached.client);
+            assert!(Instant::now() < deadline, "session not released after EOF");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_exit_with_nobody_attached_stays_until_seen() {
+        let registry = Arc::new(PtyRegistry::default());
+        let (exit_tx, exit_rx) = mpsc::channel::<Option<i32>>();
+        let id = registry
+            .spawn_detached(temp_opts(), Vec::new(), move |_, code| {
+                let _ = exit_tx.send(code);
+            })
+            .expect("spawn");
+        thread::sleep(Duration::from_millis(1500));
+        let cmd: &[u8] = if cfg!(windows) { b"exit 3\r\n" } else { b"exit 3\n" };
+        registry.write(id, cmd).unwrap();
+        assert_eq!(exit_rx.recv_timeout(Duration::from_secs(10)), Ok(Some(3)));
+        assert!(registry.session(id).is_some(), "a tombstone");
+
+        registry.forget(id + 1);
+        let attached = registry.attach(id, true, Arc::new(|| {})).expect("attach");
+        assert_eq!(attached.exit, Some(Some(3)));
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.session(id).is_some() {
+            out.extend(registry.take_from(id, attached.client));
+            assert!(Instant::now() < deadline, "tombstone not released once seen");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(String::from_utf8_lossy(&out).contains("exit 3"), "the final screen: {:?}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn forget_drops_a_tombstone_and_leaves_a_live_session() {
+        let registry = Arc::new(PtyRegistry::default());
+        let (exit_tx, exit_rx) = mpsc::channel::<Option<i32>>();
+        let id = registry
+            .spawn_detached(temp_opts(), Vec::new(), move |_, code| {
+                let _ = exit_tx.send(code);
+            })
+            .expect("spawn");
+        registry.forget(id);
+        assert!(registry.session(id).is_some(), "still running");
+        assert!(registry.contains(id));
+        thread::sleep(Duration::from_millis(1500));
+        let cmd: &[u8] = if cfg!(windows) { b"exit\r\n" } else { b"exit\n" };
+        registry.write(id, cmd).unwrap();
+        exit_rx.recv_timeout(Duration::from_secs(10)).expect("exit");
+        registry.forget(id);
+        assert!(registry.session(id).is_none());
+        assert_eq!(registry.attach(id, true, Arc::new(|| {})).err(), Some(format!("no pty {id}")));
     }
 
     /// Spawn a shell, type an echo, check the bytes come back through
@@ -537,6 +856,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     shell: Some(echo_shell()),
+                    env_overlay: None,
                 },
                 move |id| {
                     let _ = ready_tx.send(id);
@@ -593,14 +913,14 @@ mod tests {
         assert_eq!(code, Some(0));
         assert!(!registry.contains(id), "handle removed after exit");
 
-        // The outbox outlives the handle until the tail has been taken.
+        // The session outlives the handle until the tail has been taken.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             registry.take(id);
-            if !registry.outboxes.lock().unwrap().contains_key(&id) {
+            if !registry.session(id).is_some() {
                 break;
             }
-            assert!(Instant::now() < deadline, "outbox not released after EOF");
+            assert!(Instant::now() < deadline, "session not released after EOF");
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -619,6 +939,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     shell: Some(echo_shell()),
+                    env_overlay: None,
                 },
                 |_| {},
                 |_, _| {},
@@ -643,6 +964,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     shell: Some(echo_shell()),
+                    env_overlay: None,
                 },
                 proxy_env(&resolved, None),
                 move |id| {
@@ -672,6 +994,50 @@ mod tests {
         registry.kill(id).ok();
     }
 
+    /// A fresh environment leaves this process's own variables out; the
+    /// overlay puts them back (plan-19 5.3).
+    #[cfg(windows)]
+    #[test]
+    fn spawn_env_is_fresh_plus_overlay() {
+        std::env::set_var("VEAL_PTY_ENV_TEST", "from-test-process");
+        let run = |overlay: Option<Vec<(String, String)>>| {
+            let registry = Arc::new(PtyRegistry::default());
+            let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+            let id = registry
+                .spawn(
+                    SpawnOptions {
+                        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                        cols: 80,
+                        rows: 24,
+                        shell: Some(echo_shell()),
+                        env_overlay: overlay,
+                    },
+                    move |id| {
+                        let _ = ready_tx.send(id);
+                    },
+                    |_, _| {},
+                )
+                .expect("spawn");
+            let mut out = Vec::new();
+            read_until(&registry, id, &ready_rx, &mut out, Duration::from_secs(10), |b| {
+                b.windows(4).any(|w| w == b"\x1b[6n")
+            });
+            registry.write(id, b"\x1b[1;1R").unwrap();
+            read_until(&registry, id, &ready_rx, &mut out, Duration::from_secs(10), |b| b.contains(&b'>'));
+            registry.write(id, b"echo [%VEAL_PTY_ENV_TEST%] & set /a 6*7\r\n").unwrap();
+            // `42` is only in the output, never in the echoed input.
+            read_until(&registry, id, &ready_rx, &mut out, Duration::from_secs(10), |b| {
+                String::from_utf8_lossy(b).contains("42")
+            });
+            registry.kill(id).ok();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let bare = run(None);
+        assert!(!bare.contains("from-test-process"), "{bare:?}");
+        let with = run(Some(vec![("VEAL_PTY_ENV_TEST".into(), "from-overlay".into())]));
+        assert!(with.contains("[from-overlay]"), "{with:?}");
+    }
+
     /// Plan-16: the footer reads `failed to start shell: X is not on PATH`.
     #[test]
     fn missing_shell_is_named_plainly() {
@@ -679,7 +1045,7 @@ mod tests {
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let spawn = |shell: &str| {
             registry.spawn(
-                SpawnOptions { cwd: cwd.clone(), cols: 80, rows: 24, shell: Some(shell.into()) },
+                SpawnOptions { cwd: cwd.clone(), cols: 80, rows: 24, shell: Some(shell.into()), env_overlay: None },
                 |_| {},
                 |_, _| {},
             )
@@ -689,6 +1055,129 @@ mod tests {
         assert_eq!(spawn(&as_path), Err(format!("{as_path}: not found")));
         assert!(!registry.contains(1), "nothing should be registered");
         assert!(registry.pids().is_empty());
+    }
+
+    fn open_key(registry: &Arc<PtyRegistry>, key: &str) -> Result<Opened, String> {
+        registry.open(key, temp_opts(), Vec::new(), Arc::new(|_| {}), |_, _| {})
+    }
+
+    #[test]
+    fn open_spawns_once_per_key_and_attaches_after_that() {
+        let registry = Arc::new(PtyRegistry::default());
+        let first = open_key(&registry, "key-a").expect("spawn");
+        assert_eq!(first.client, FIRST_CLIENT);
+        let again = open_key(&registry, "key-a").expect("attach");
+        assert_eq!(again.id, first.id, "the same shell");
+        assert_ne!(again.client, first.client);
+        assert_eq!(registry.pids().len(), 1);
+        assert!(registry.take_from(again.id, again.client).starts_with(b"\x1bc"), "attach starts with a snapshot");
+        let other = open_key(&registry, "key-b").expect("spawn");
+        assert_ne!(other.id, first.id);
+        assert_eq!(registry.list().iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["key-a", "key-b"]);
+        registry.kill_all();
+    }
+
+    #[test]
+    fn opens_racing_on_one_key_make_one_shell() {
+        let registry = Arc::new(PtyRegistry::default());
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let r = Arc::clone(&registry);
+                thread::spawn(move || open_key(&r, "racing").expect("open").id)
+            })
+            .collect();
+        let ids: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+        assert_eq!(registry.pids().len(), 1);
+        registry.kill_all();
+    }
+
+    #[test]
+    fn attach_resizes_to_the_clients_size() {
+        let registry = Arc::new(PtyRegistry::default());
+        let id = open_key(&registry, "sized").expect("spawn").id;
+        let current = || registry.panes.lock().unwrap().get(&id).unwrap().master.get_size().unwrap();
+        registry.attach_key("sized", 100, 30, Arc::new(|_| {})).expect("attach");
+        assert_eq!((current().cols, current().rows), (100, 30));
+        assert!(registry.attach_key("nope", 100, 30, Arc::new(|_| {})).is_none());
+        registry.kill_all();
+    }
+
+    #[test]
+    fn a_fifth_session_is_refused_and_an_attach_is_not() {
+        let registry = Arc::new(PtyRegistry::default());
+        for i in 0..MAX_SESSIONS {
+            open_key(&registry, &format!("cap-{i}")).expect("spawn");
+        }
+        assert_eq!(open_key(&registry, "cap-extra").err(), Some("already running 4 terminals".to_string()));
+        assert!(open_key(&registry, "cap-0").is_ok(), "attaching makes nothing new");
+        registry.kill_key("cap-1").unwrap();
+        assert!(open_key(&registry, "cap-extra").is_ok(), "killing one makes room");
+        registry.kill_all();
+    }
+
+    #[test]
+    fn attach_reports_the_last_detected_agent() {
+        let registry = Arc::new(PtyRegistry::default());
+        let id = open_key(&registry, "agented").expect("spawn").id;
+        registry.note_agent(id, Some("claude".into()));
+        assert_eq!(open_key(&registry, "agented").unwrap().agent.as_deref(), Some("claude"));
+        assert_eq!(registry.agents(), vec!["claude".to_string()]);
+        registry.note_agent(id, None);
+        assert_eq!(open_key(&registry, "agented").unwrap().agent, None);
+        registry.kill_all();
+    }
+
+    #[test]
+    fn detach_all_keeps_the_shell_and_a_killed_key_is_gone() {
+        let registry = Arc::new(PtyRegistry::default());
+        let id = open_key(&registry, "kept").expect("spawn").id;
+        registry.detach_all();
+        assert!(registry.contains(id), "still running");
+        assert_eq!(registry.list().len(), 1);
+        registry.kill_key("kept").unwrap();
+        assert!(registry.list().is_empty());
+        assert_eq!(registry.kill_key("kept"), Ok(()), "idempotent");
+        registry.forget_key("kept");
+    }
+
+    #[test]
+    fn a_keyed_tombstone_stays_for_every_reload_until_its_pane_closes() {
+        let registry = Arc::new(PtyRegistry::default());
+        let first = open_key(&registry, "dead").expect("spawn");
+        // Nobody here answers ConPTY's opening query, which is what this client
+        // leaving has to take care of, or the shell below never exits.
+        registry.detach_all();
+        thread::sleep(Duration::from_millis(1500));
+        let cmd: &[u8] = if cfg!(windows) { b"exit 3\r\n" } else { b"exit 3\n" };
+        registry.write(first.id, cmd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while registry.list().first().is_some_and(|s| !s.exited) {
+            assert!(Instant::now() < deadline, "no exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Long enough for EOF: the take after it is what used to drop the session.
+        let drain = |client| {
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut out = Vec::new();
+            while Instant::now() < end {
+                out.extend(registry.take_from(first.id, client));
+                thread::sleep(Duration::from_millis(20));
+            }
+            out
+        };
+
+        for _ in 0..3 {
+            let again = open_key(&registry, "dead").expect("attach");
+            assert_eq!(again.id, first.id, "the tombstone, not a new shell");
+            assert_eq!(again.exit, Some(Some(3)));
+            let screen = drain(again.client);
+            assert!(String::from_utf8_lossy(&screen).contains("exit 3"), "the final screen");
+            registry.detach_all();
+        }
+
+        registry.kill_key("dead").unwrap();
+        assert!(registry.list().is_empty(), "closing the pane drops it");
     }
 
     #[test]

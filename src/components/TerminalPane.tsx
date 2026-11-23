@@ -4,9 +4,10 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
-import { spawnPty, type PtySession } from "../pty";
+import { onDaemonLost, openPty, type PtySession } from "../pty";
 import { createResizeScheduler } from "../resize";
 import type { PaneNode } from "../layout/tree";
 import { basename, tilde } from "../paths";
@@ -33,7 +34,7 @@ interface Props {
 }
 
 export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: Props) {
-  const { id, cwd } = pane;
+  const { id, cwd, session: sessionKey } = pane;
   // Colour comes from detection alone (plan-17): red and named while an
   // agent runs, blue `shell` otherwise.
   const accent = agent ? "agent" : "shell";
@@ -44,6 +45,12 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
   const termRef = useRef<Terminal | null>(null);
   const [exitCode, setExitCode] = useState<number | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  // The background service stopped (plan-19 5.10). Restart remounts the
+  // terminal, and the open spawns afresh: the new daemon has never heard of
+  // this key. Not automatic: the agents' work state is gone, and the user
+  // should know.
+  const [lost, setLost] = useState(false);
+  const [generation, setGeneration] = useState(0);
   // Sidebar project name for the header; basename when the pane is elsewhere.
   const projectName = useProjects((s) => projectForCwd(s.projects, cwd)?.name ?? basename(cwd));
   const mode = useEffectiveMode();
@@ -59,7 +66,8 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
       cursorBlink: true,
       allowProposedApi: true,
       theme: terminalTheme(),
-      // Turns on xterm's ConPTY heuristics (scrollback on resize, no reflow).
+      // Turns on xterm's ConPTY heuristics. At this build it reflows the main
+      // screen on resize and leaves only the alternate screen alone.
       windowsPty: isWindows ? { backend: "conpty", buildNumber: 26200 } : undefined,
     });
     termRef.current = term;
@@ -98,6 +106,10 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // The default Unicode 6 table makes an emoji 1 column wide where the shell's
+    // emulator says 2, and a restored screen must agree with it (plan-19).
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = "11";
     term.open(host);
 
     // A paste with an image and no text would paste nothing; send Alt+V's
@@ -128,6 +140,11 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
 
     let session: PtySession | null = null;
     let disposed = false;
+    const offLost = onDaemonLost(() => {
+      if (disposed) return;
+      session = null;
+      setLost(true);
+    });
     const disposables: Array<() => void> = [() => host.removeEventListener("paste", onPaste, true)];
 
     // Wire input before spawning. ConPTY's conhost opens with a cursor-position
@@ -178,10 +195,14 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     };
     // xterm's write callback fires once the bytes are parsed; the next
     // fetch waits for it (plan-15).
-    spawnPty({ cwd, cols, rows, shell, proxyMode, proxyPort, proxyBypass }, (bytes, done) => term.write(bytes, done))
+    // Attaches if this pane's shell is already running (a reload), and then the
+    // first bytes are a snapshot of its screen. Otherwise this starts the shell.
+    openPty({ key: sessionKey, cwd, cols, rows, shell, proxyMode, proxyPort, proxyBypass }, (bytes, done) =>
+      term.write(bytes, done),
+    )
       .then((s) => {
         if (disposed) {
-          s.kill().catch(() => {});
+          s.detach().catch(() => {});
           return;
         }
         session = s;
@@ -210,14 +231,16 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
 
     return () => {
       disposed = true;
+      offLost();
       observer.disconnect();
       resizer.cancel();
       disposables.forEach((d) => d());
-      session?.kill().catch(() => {});
+      // Only detaches: the shell ends when the pane leaves the layout (sessions.ts).
+      session?.detach().catch(() => {});
       term.dispose();
       termRef.current = null;
     };
-  }, [id, cwd]);
+  }, [id, cwd, sessionKey, generation]);
 
   // Plan-11: xterm's palette follows the app's tokens. Declared after the
   // mount effect so the first run sees the terminal; re-runs on mode change.
@@ -255,8 +278,26 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
         </button>
       </div>
       <div className="pane-term" ref={hostRef} />
-      {error && <div className="pane-footer error">failed to start shell: {error}</div>}
-      {exitCode !== undefined && (
+      {lost ? (
+        <div className="pane-footer error">
+          background service stopped{" "}
+          <button
+            className="btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLost(false);
+              setError(null);
+              setExitCode(undefined);
+              setGeneration((g) => g + 1);
+            }}
+          >
+            Restart
+          </button>
+        </div>
+      ) : (
+        error && <div className="pane-footer error">failed to start shell: {error}</div>
+      )}
+      {!lost && exitCode !== undefined && (
         <div className="pane-footer">process exited (code {exitCode ?? "?"})</div>
       )}
     </div>

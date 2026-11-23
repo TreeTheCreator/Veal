@@ -1,6 +1,6 @@
 [package]
 name = "veal"
-version = "0.1.2"
+version = "0.1.3"
 description = "Terminal multiplexer, file viewer and task manager for agentic dev work"
 authors = ["Triyan"]
 edition = "2021"
@@ -10,7 +10,7 @@ edition = "2021"
 # This manifest is the workspace root as well as the app, so `target/` stays
 # where scripts/release.mjs looks for the installer (plan-19).
 [workspace]
-members = ["core"]
+members = ["core", "daemon"]
 
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
@@ -48,5 +48,5 @@ tempfile = "3.27.0"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+panic = "unwind"
 strip = true
