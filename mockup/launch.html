@@ -1,0 +1,425 @@
+<title>Veal 0.1 Launch</title>
+<meta name="description" content="Veal 0.1 is out: every coding agent, every project, one window on Windows.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300..900&family=Geist+Mono:wght@400..700&display=swap">
+<style>
+/* Layout: a poster hero with a live, draggable rebuild of the app, then a bento of every feature, then three install steps.
+   Single dark look by choice (it's the app's own world); palette is Veal's app tokens. */
+:root {
+  --void: #050506;
+  --bg: #0c0c0d;
+  --sunk: #070708;
+  --panel: #111112;
+  --panel-2: #19191b;
+  --line: #232326;
+  --line-strong: #323236;
+  --text: #ececef;
+  --text-2: #a4a4ab;
+  --muted: #6f6f77;
+  --agent: #e0563e;
+  --agent-soft: rgba(224, 86, 62, .16);
+  --shell: #7aa2ff;
+  --shell-soft: rgba(122, 162, 255, .16);
+  --ok: #62c483;
+  --ok-soft: rgba(98, 196, 131, .14);
+  --num: #e3b34f;
+  --violet: #c6a0f6;
+  --sans: "Geist", "Segoe UI", system-ui, sans-serif;
+  --mono: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { background: var(--void); overflow-x: clip; }
+body { background: var(--void); color: var(--text); font: 16px/1.55 var(--sans); -webkit-font-smoothing: antialiased; padding-inline: 16px; padding-block: 0 64px; overflow-x: hidden; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--shell); outline-offset: 3px; }
+.mono { font-family: var(--mono); }
+.wrap { max-width: 1160px; margin: 0 auto; }
+
+/* ---------- Hero ---------- */
+.hero { position: relative; padding-block: 56px 40px; display: grid; gap: 40px; isolation: isolate; }
+.hero::before, .hero::after { content: ""; position: absolute; z-index: -1; border-radius: 50%; filter: blur(60px); pointer-events: none; }
+.hero::before { width: 720px; height: 520px; left: -220px; top: -160px; background: radial-gradient(closest-side, rgba(224,86,62,.30), transparent 70%); }
+.hero::after { width: 760px; height: 560px; right: -260px; top: 120px; background: radial-gradient(closest-side, rgba(122,162,255,.26), transparent 70%); }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.mark { display: flex; align-items: center; gap: 12px; font: 700 22px var(--sans); letter-spacing: -.03em; }
+.mark svg { width: 34px; height: 34px; color: var(--text); }
+.out { font: 500 12px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--ok); display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid rgba(98,196,131,.35); border-radius: 999px; background: var(--ok-soft); }
+.out i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 rgba(98,196,131,.6); animation: ping 2s infinite; }
+
+.pitch { display: grid; gap: 28px; }
+.pitch-foot { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 20px 48px; align-items: end; }
+h1 { margin: 0; font: 850 clamp(52px, 9.6vw, 128px)/.9 var(--sans); letter-spacing: -.065em; text-wrap: balance; }
+h1 .r { color: var(--agent); }
+h1 .b { color: var(--shell); }
+h1 .p { color: var(--muted); }
+.lede { margin: 0; font-size: clamp(17px, 2vw, 20px); color: var(--text-2); max-width: 44ch; }
+.lede b { color: var(--text); font-weight: 600; }
+.cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; }
+.dl { display: inline-flex; align-items: center; gap: 12px; text-decoration: none; background: var(--text); color: var(--void); font: 650 17px var(--sans); padding: 15px 22px 15px 18px; border-radius: 12px; box-shadow: 0 18px 50px rgba(224,86,62,.28), inset 0 -2px 0 rgba(0,0,0,.12); transition: transform .15s, box-shadow .15s; }
+.dl:hover { transform: translateY(-2px); box-shadow: 0 24px 60px rgba(224,86,62,.4), inset 0 -2px 0 rgba(0,0,0,.12); }
+.dl svg { width: 20px; height: 20px; }
+.fine { font: 13px/1.5 var(--mono); color: var(--muted); }
+
+/* ---------- Live app window ---------- */
+.stagebox { position: relative; width: 100%; max-width: 100%; aspect-ratio: 1160 / 640; }
+.win { position: absolute; left: 0; top: 0; width: 1160px; height: 640px; transform-origin: 0 0; border-radius: 14px; overflow: hidden; background: var(--bg); font: 13px/1.45 var(--sans);
+  box-shadow: 0 50px 140px rgba(0,0,0,.75), 0 0 0 1px #2a2a2f, 0 0 120px rgba(122,162,255,.08); }
+.titlebar { height: 30px; display: flex; align-items: center; justify-content: space-between; background: #0a0a0b; border-bottom: 1px solid var(--line); padding-left: 12px; font-size: 12px; color: var(--text-2); }
+.titlebar .wc { display: flex; color: var(--muted); }
+.titlebar .wc span { width: 44px; text-align: center; }
+.appbar { height: 44px; display: grid; grid-template-columns: 220px 1fr auto; align-items: center; background: var(--panel); border-bottom: 1px solid var(--line); padding: 0 14px 0 16px; column-gap: 14px; }
+.appbar .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15px; }
+.appbar .brand svg { width: 20px; height: 20px; }
+.appbar .brand small { color: var(--muted); font-weight: 400; font-size: 12px; }
+.tabs { display: flex; background: var(--sunk); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }
+.tab { padding: 5px 14px; border-radius: 6px; color: var(--text-2); display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.tab kbd { font: 10px var(--mono); color: var(--muted); }
+.tab.on { background: var(--panel-2); color: var(--text); font-weight: 500; }
+.app { display: grid; grid-template-columns: 220px 1fr; height: 566px; }
+.side { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+.side-head { padding: 14px 16px 8px; font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+.proj { margin: 0 8px; padding: 7px 10px; border-radius: 8px; display: grid; grid-template-columns: 1fr auto; align-items: center; }
+.proj b { font-weight: 500; font-size: 14px; }
+.proj small { grid-column: 1; font: 11px var(--mono); color: var(--muted); }
+.proj.on { background: var(--panel-2); }
+.dot { grid-row: 1 / span 2; grid-column: 2; width: 8px; height: 8px; border-radius: 50%; background: var(--agent); animation: ping 1.8s infinite; }
+.side-foot { margin-top: auto; border-top: 1px solid var(--line); padding: 13px 18px; color: var(--text-2); font-size: 14px; }
+.main { display: flex; flex-direction: column; min-width: 0; }
+.toolbar { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--text-2); }
+.btn { padding: 4px 12px; border-radius: 7px; background: var(--text); color: var(--bg); font-weight: 500; font-size: 12.5px; }
+.grow { flex: 1; }
+.hint { font: 12px var(--mono); color: var(--num); }
+.grid { position: relative; flex: 1; display: grid; grid-template-columns: var(--split, 58%) 6px 1fr; grid-template-rows: 1fr 1fr; gap: 8px 0; padding: 8px; }
+.pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--sunk); border: 1px solid var(--line); border-left-width: 3px; border-radius: 10px; overflow: hidden; }
+.pane.a { border-left-color: var(--agent); } .pane.s { border-left-color: var(--shell); }
+.grid .pane:nth-child(1) { grid-column: 1; grid-row: 1; }
+.grid .pane:nth-child(2) { grid-column: 3; grid-row: 1; }
+.grid .pane:nth-child(3) { grid-column: 1; grid-row: 2; }
+.grid .pane:nth-child(4) { grid-column: 3; grid-row: 2; }
+.ph { height: 30px; flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px; }
+.badge { font: 600 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 2px 7px; border-radius: 5px; }
+.a .badge { color: var(--agent); background: var(--agent-soft); }
+.s .badge { color: var(--shell); background: var(--shell-soft); }
+.ph .pn { font-family: var(--mono); color: var(--text-2); }
+.term { flex: 1; overflow: hidden; padding: 9px 12px; font: 12.5px/1.6 var(--mono); white-space: pre; }
+.mu { color: var(--muted); } .ok { color: var(--ok); } .ag { color: var(--agent); } .sh { color: var(--shell); } .nu { color: var(--num); } .t2 { color: var(--text-2); }
+.cur { display: inline-block; width: .6em; height: 1.1em; background: var(--text); vertical-align: -.2em; animation: blink 1.1s steps(1) infinite; }
+.divider { grid-column: 2; grid-row: 1 / span 2; cursor: col-resize; position: relative; touch-action: none; }
+.divider::before { content: ""; position: absolute; left: 2px; top: 0; bottom: 0; width: 2px; border-radius: 2px; background: var(--shell); opacity: .55; transition: opacity .2s; }
+.divider:hover::before, .divider.drag::before { opacity: 1; }
+.divider::after { content: ""; position: absolute; left: -7px; top: 50%; width: 20px; height: 44px; margin-top: -22px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--shell); box-shadow: 0 0 24px rgba(122,162,255,.45); }
+.grab { position: absolute; z-index: 3; top: 0; transform: translate(-50%, -130%); font: 600 12px var(--mono); color: var(--void); background: var(--shell); padding: 5px 10px; border-radius: 6px; white-space: nowrap; pointer-events: none; transition: opacity .3s; }
+.grab::after { content: ""; position: absolute; left: 50%; bottom: -5px; margin-left: -5px; border: 5px solid transparent; border-bottom: 0; border-top-color: var(--shell); }
+.grab.gone { opacity: 0; }
+
+/* ---------- Section heads ---------- */
+section { padding-block: 72px 0; }
+.eyebrow { font: 500 12px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); margin: 0 0 14px; }
+h2 { margin: 0; font: 800 clamp(36px, 5.6vw, 68px)/.95 var(--sans); letter-spacing: -.055em; text-wrap: balance; max-width: 15ch; }
+h2 span { color: var(--agent); }
+.sec-lede { margin: 16px 0 0; color: var(--text-2); font-size: 18px; max-width: 58ch; }
+
+/* ---------- Bento ---------- */
+.bento { margin-top: 40px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+.cell { min-width: 0; background: linear-gradient(180deg, #0f0f11, #0a0a0b); border: 1px solid #1c1c20; border-radius: 18px; padding: 24px; display: flex; flex-direction: column; gap: 14px; position: relative; overflow: hidden; transition: border-color .2s, transform .2s; }
+.cell:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+.w3 { grid-column: span 3; } .w2 { grid-column: span 2; } .w4 { grid-column: span 4; }
+.cell h3 { margin: 0; font: 700 23px/1.1 var(--sans); letter-spacing: -.03em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cell h3 kbd, .k { font: 500 11px var(--mono); color: var(--text-2); border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 6px; padding: 2px 7px; background: var(--panel); letter-spacing: 0; }
+.cell p { margin: 0; color: var(--text-2); font-size: 15px; max-width: 52ch; }
+.cell p code { font: 13px var(--mono); color: var(--text); }
+.viz { margin-top: auto; border-radius: 12px; background: var(--sunk); border: 1px solid var(--line); padding: 14px; font: 12px/1.6 var(--mono); color: var(--text-2); min-width: 0; }
+
+/* terminal viz */
+.minigrid { display: grid; grid-template-columns: 1.3fr 1fr; grid-template-rows: 46px 46px; gap: 6px; }
+.minigrid div { border-radius: 7px; border: 1px solid var(--line); border-left: 3px solid var(--shell); background: var(--panel); padding: 5px 8px; font-size: 11px; color: var(--muted); }
+.minigrid .ag { border-left-color: var(--agent); color: var(--agent); }
+/* agents viz */
+.chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.chips span { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; padding: 4px 9px; border-radius: 6px; color: var(--agent); background: var(--agent-soft); }
+.quit { margin-top: 12px; display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line-strong); }
+.quit b { color: var(--text); font: 600 13px var(--sans); }
+.quit .row { display: flex; gap: 8px; justify-content: flex-end; }
+.quit .row span { font: 500 12px var(--sans); padding: 4px 11px; border-radius: 6px; border: 1px solid var(--line-strong); color: var(--text); }
+.quit .row .danger { background: var(--agent); border-color: transparent; color: var(--void); }
+/* files viz */
+.code { display: grid; grid-template-columns: 26px 1fr; white-space: pre; overflow-x: auto; }
+.code .ln { color: var(--muted); text-align: right; padding-right: 10px; }
+.kw { color: var(--violet); } .ty { color: var(--num); } .fn { color: var(--shell); } .cm { color: var(--muted); }
+.saved { display: inline-flex; gap: 6px; align-items: center; margin-top: 10px; color: var(--ok); }
+/* tasks viz */
+.kan { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.kan > div { display: grid; gap: 6px; align-content: start; }
+.kan h4 { margin: 0 0 2px; font: 500 11px var(--mono); color: var(--muted); display: flex; justify-content: space-between; }
+.kan .c { background: var(--panel-2); border: 1px solid var(--line-strong); border-radius: 7px; padding: 7px 8px; font: 500 12px/1.3 var(--sans); color: var(--text); }
+.kan .c small { display: block; font: 10px var(--mono); color: var(--muted); margin-top: 3px; }
+.kan .c small em { font-style: normal; color: var(--agent); }
+.kan .c small .d { color: var(--ok); }
+/* sidebar viz */
+.plist { display: grid; gap: 4px; }
+.plist div { display: flex; justify-content: space-between; align-items: center; padding: 6px 9px; border-radius: 7px; color: var(--text); font: 500 13px var(--sans); }
+.plist div:first-child { background: var(--panel-2); }
+.plist i { width: 7px; height: 7px; border-radius: 50%; background: var(--agent); animation: ping 1.8s infinite; }
+/* resume viz */
+.resume { display: grid; gap: 6px; }
+.resume div { display: flex; justify-content: space-between; gap: 10px; }
+.resume b { color: var(--text); font-weight: 500; }
+/* settings viz */
+.seg { display: inline-flex; padding: 3px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
+.seg span { padding: 3px 10px; border-radius: 6px; font: 500 12px var(--sans); color: var(--text-2); }
+.seg .on { background: var(--panel-2); color: var(--text); }
+.set { display: grid; gap: 10px; }
+.set > div { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* update viz */
+.toast { display: flex; gap: 12px; align-items: center; padding: 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line-strong); box-shadow: 0 16px 40px rgba(0,0,0,.5); }
+.toast .ic { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: var(--ok-soft); color: var(--ok); flex: 0 0 auto; }
+.toast .t { flex: 1; min-width: 0; font: 13px/1.35 var(--sans); color: var(--text-2); }
+.toast .t b { color: var(--text); display: block; font-weight: 600; }
+.toast .go { font: 600 12px var(--sans); padding: 6px 11px; border-radius: 6px; background: var(--text); color: var(--void); }
+/* keys */
+.keys { display: flex; flex-wrap: wrap; gap: 10px 22px; }
+.keys div { display: flex; gap: 8px; align-items: center; color: var(--text-2); font-size: 14px; }
+
+/* ---------- Install ---------- */
+.steps { margin-top: 36px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.step { min-width: 0; padding: 24px; border-radius: 18px; border: 1px solid #1c1c20; display: grid; gap: 10px; align-content: start; }
+.step .n { font: 700 13px var(--mono); color: var(--num); }
+.step h3 { margin: 0; font: 700 21px var(--sans); letter-spacing: -.02em; }
+.step p { margin: 0; color: var(--text-2); font-size: 15px; }
+.step p b { color: var(--text); font-weight: 600; }
+.finale { margin-top: 56px; padding: 44px 32px; border-radius: 24px; text-align: center; display: grid; justify-items: center; gap: 18px;
+  background: radial-gradient(120% 140% at 0% 0%, rgba(224,86,62,.22), transparent 55%), radial-gradient(120% 140% at 100% 100%, rgba(122,162,255,.2), transparent 55%), var(--bg); border: 1px solid #25252a; }
+.finale > svg { width: 64px; height: 64px; }
+.finale h2 { max-width: 18ch; }
+.finale h2 i { font-style: normal; color: var(--shell); }
+.stack { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 18px; font: 12.5px var(--mono); color: var(--muted); }
+
+@keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(224,86,62,.55); } 70%, 100% { box-shadow: 0 0 0 7px rgba(224,86,62,0); } }
+.out i { animation-name: pingg; }
+@keyframes pingg { 0% { box-shadow: 0 0 0 0 rgba(98,196,131,.6); } 70%, 100% { box-shadow: 0 0 0 7px rgba(98,196,131,0); } }
+@keyframes blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+@media (max-width: 900px) {
+  .pitch-foot { grid-template-columns: minmax(0, 1fr); }
+  .bento { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .w3, .w4 { grid-column: span 2; } .w2 { grid-column: span 1; }
+  .steps { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .hero { padding-block: 32px 24px; gap: 28px; }
+  .bento { grid-template-columns: minmax(0, 1fr); }
+  .w2, .w3, .w4 { grid-column: span 1; }
+  .cell { padding: 20px; }
+  .win { border-radius: 8px; }
+  .finale { padding: 36px 20px; }
+}
+</style>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <mask id="face"><rect width="32" height="32" fill="#fff"/><rect x="11.5" y="20" width="9" height="6" rx="3" fill="#000"/><path d="M9.75 13.25 L12.35 15 L9.75 16.75" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><rect x="19.3" y="14.35" width="3.4" height="1.3" rx="0.65" fill="#000"/><polygon points="12.3,0 16,17 19.7,0" fill="#000"/></mask>
+    <g id="logo">
+      <path d="M9 10 C5.5 7.5 1.5 8 2 10.5 C2.5 13.5 6 14.5 9 14 Z"/><path d="M23 10 C26.5 7.5 30.5 8 30 10.5 C29.5 13.5 26 14.5 23 14 Z"/>
+      <g mask="url(#face)"><path d="M11 6 C13 4.5 19 4.5 21 6 C24.5 8.5 25 14 24 19 C23 25 20 29 16 29 C12 29 9 25 8 19 C7 14 7.5 8.5 11 6 Z"/><circle cx="11" cy="5.8" r="1.5"/><circle cx="21" cy="5.8" r="1.5"/></g>
+      <circle cx="14" cy="23" r="1.1"/><circle cx="18" cy="23" r="1.1"/>
+    </g>
+  </defs>
+</svg>
+
+<div class="wrap">
+  <header class="hero" id="poster">
+    <div class="top">
+      <div class="mark"><svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><use href="#logo"/></svg>veal</div>
+      <span class="out"><i></i>v0.1.0 is out now</span>
+    </div>
+
+    <div class="pitch">
+      <h1>Every <span class="r">agent.</span> Every <span class="b">project.</span><br><span class="p">One window.</span></h1>
+      <div class="pitch-foot">
+        <p class="lede">Veal runs <b>Claude Code, Codex, Aider</b> and your shells side by side, with your files and to-do lists in the same window. Built for Windows. Free.</p>
+        <div class="cta-row">
+          <a class="dl" href="https://github.com/TreeTheCreator/Veal/releases/latest" target="_blank" rel="noopener">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M6 10l6 6 6-6M4 20h16"/></svg>
+            Download for Windows
+          </a>
+          <span class="fine">64-bit installer<br>no admin prompt</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="stagebox" id="stagebox">
+      <div class="win" id="win">
+        <div class="titlebar"><span>Veal</span><div class="wc"><span>&#8212;</span><span>&#9633;</span><span>&#10005;</span></div></div>
+        <div class="appbar">
+          <div class="brand"><svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><use href="#logo"/></svg>veal <small>0.1</small></div>
+          <div></div>
+          <div class="tabs"><span class="tab on">Terminal <kbd>Ctrl 1</kbd></span><span class="tab">Files <kbd>Ctrl 2</kbd></span><span class="tab">Tasks <kbd>Ctrl 3</kbd></span></div>
+        </div>
+        <div class="app">
+          <aside class="side">
+            <div class="side-head"><span>Pinned projects</span><span class="mono">5</span></div>
+            <div class="proj on"><b>veal</b><small>C:\dev\veal</small><span class="dot"></span></div>
+            <div class="proj"><b>science-fair</b><small>C:\dev\science-fair</small></div>
+            <div class="proj"><b>discord-bot</b><small>C:\dev\discord-bot</small><span class="dot"></span></div>
+            <div class="proj"><b>portfolio</b><small>C:\dev\portfolio</small></div>
+            <div class="proj"><b>cs-homework</b><small>C:\dev\cs-homework</small></div>
+            <div class="side-foot">Settings</div>
+          </aside>
+          <div class="main">
+            <div class="toolbar"><span class="btn">+ New terminal &#9662;</span><span class="grow"></span><span class="hint" id="hint">&larr; drag the blue divider &rarr;</span><span class="mono">4 of 4 panes</span></div>
+            <div class="grid" id="grid">
+              <div class="pane a"><div class="ph"><span class="badge">claude</span><span class="pn">veal</span></div><div class="term"><span class="mu">PS C:\dev\veal&gt; </span>claude
+<span class="ag">&#10043; Claude Code</span>
+<span class="mu">&gt; </span>add a dark mode toggle to settings
+<span class="t2">&#9679; Read src/settings/Settings.tsx</span>
+<span class="t2">&#9679; Update src/settings/Settings.tsx </span><span class="nu">+42 &minus;6</span>
+<span class="t2">&#9679; Bash pnpm test</span>
+<span class="ok">  &#10003; 38 passed &middot; 0 failed</span>
+Done. The toggle follows the system theme by default.<span class="cur"></span></div></div>
+              <div class="divider" id="divider" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0"><span class="grab" id="grab">drag me</span></div>
+              <div class="pane s"><div class="ph"><span class="badge">shell</span><span class="pn">portfolio</span></div><div class="term"><span class="mu">PS C:\dev\portfolio&gt; </span>pnpm dev
+
+  <span class="sh">VITE v7.1.0</span><span class="t2">  ready in 212 ms</span>
+
+<span class="mu">  &#10140;  Local:   </span><span class="sh">http://localhost:5173/</span>
+  <span class="ok">hmr update /src/App.tsx</span></div></div>
+              <div class="pane a"><div class="ph"><span class="badge">codex</span><span class="pn">discord-bot</span></div><div class="term"><span class="mu">PS C:\dev\discord-bot&gt; </span>codex
+<span class="mu">&gt; </span>add a /homework reminder command
+<span class="t2">&bull; Planning 3 steps</span>
+<span class="t2">&bull; Patched commands/remind.js</span>
+<span class="t2">&bull; npm test</span><span class="ok">   ok  1.2s</span><span class="cur"></span></div></div>
+              <div class="pane s"><div class="ph"><span class="badge">shell</span><span class="pn">cs-homework</span></div><div class="term"><span class="mu">PS C:\dev\cs-homework&gt; </span>python grader.py
+<span class="ok">test_sort ........ passed</span>
+<span class="ok">test_search ...... passed</span>
+<span class="nu">score: 10/10</span></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <section aria-labelledby="feat">
+    <p class="eyebrow">Everything in 0.1</p>
+    <h2 id="feat">Your whole setup, <span>in one place.</span></h2>
+    <p class="sec-lede">Stop juggling five terminal windows, a code editor and a notes app. Veal is three views and a sidebar, and it knows when an AI agent is working.</p>
+
+    <div class="bento">
+      <article class="cell w4">
+        <h3>Split terminals <kbd>Ctrl 1</kbd></h3>
+        <p>Up to four real shell panes, resized by dragging. Each pane opens in its project's folder, so different panes can live in different projects at once.</p>
+        <div class="viz"><div class="minigrid"><div class="ag">claude &middot; veal</div><div>shell &middot; portfolio</div><div class="ag">codex &middot; discord-bot</div><div>shell &middot; cs-homework</div></div></div>
+      </article>
+
+      <article class="cell w2">
+        <h3>Pinned projects</h3>
+        <p>Your project folders stay one click away in every view. A red dot shows where an agent is running.</p>
+        <div class="viz plist"><div>veal <i></i></div><div>discord-bot <i></i></div><div>portfolio</div></div>
+      </article>
+
+      <article class="cell w3">
+        <h3>Agent detection</h3>
+        <p>Start a coding agent and its pane turns red and gets the agent's name. Quit Veal by accident and it warns you first.</p>
+        <div class="viz">
+          <div class="chips"><span>claude</span><span>codex</span><span>aider</span><span>gemini</span><span>copilot</span><span>amp</span><span>goose</span><span>opencode</span></div>
+          <div class="quit"><b>Quit Veal?</b><span>2 agents are still running. Quitting ends their sessions.</span><div class="row"><span>Cancel</span><span class="danger">Quit anyway</span></div></div>
+        </div>
+      </article>
+
+      <article class="cell w3">
+        <h3>Files <kbd>Ctrl 2</kbd></h3>
+        <p>A live file tree with a syntax-highlighted viewer and editor. Save with <code>Ctrl+S</code>, rename with <code>F2</code>. Deleted files go to the Recycle Bin, so nothing is lost by accident.</p>
+        <div class="viz">
+          <div class="code"><span class="ln">1</span><span><span class="kw">export function</span> <span class="fn">Settings</span>() {</span><span class="ln">2</span><span>  <span class="kw">const</span> [theme, setTheme] = <span class="fn">useTheme</span>();</span><span class="ln">3</span><span>  <span class="cm">// light, dark or system</span></span><span class="ln">4</span><span>  <span class="kw">return</span> &lt;<span class="ty">ThemePicker</span> value={theme} /&gt;;</span></div>
+          <div class="saved">&#10003; Saved Settings.tsx</div>
+        </div>
+      </article>
+
+      <article class="cell w4">
+        <h3>Tasks <kbd>Ctrl 3</kbd></h3>
+        <p>A To do / In progress / Done board for every project, saved in <code>.veal/tasks.json</code> so it gets committed with your code. Switch to All projects to see every board at once.</p>
+        <div class="viz kan">
+          <div><h4>To do <span>2</span></h4><div class="c">Write README<small>portfolio</small></div><div class="c">Add leaderboard<small>discord-bot</small></div></div>
+          <div><h4>In progress <span>1</span></h4><div class="c">Dark mode toggle<small>veal &middot; <em>claude</em></small></div></div>
+          <div><h4>Done <span>2</span></h4><div class="c">Sorting assignment<small>cs-homework &middot; <span class="d">done</span></small></div><div class="c">Deploy site<small>portfolio &middot; <span class="d">done</span></small></div></div>
+        </div>
+      </article>
+
+      <article class="cell w2">
+        <h3>Picks up where you left off</h3>
+        <p>Close Veal and reopen it: everything is back.</p>
+        <div class="viz resume"><div><span>panes</span><b>4 restored</b></div><div><span>open files</span><b>Settings.tsx</b></div><div><span>view</span><b>Terminal</b></div></div>
+      </article>
+
+      <article class="cell w2">
+        <h3>Settings</h3>
+        <p>Pick your theme and your shell, and set a proxy port for new terminals if you need one.</p>
+        <div class="viz set">
+          <div><span>Theme</span><span class="seg"><span>Light</span><span class="on">Dark</span><span>System</span></span></div>
+          <div><span>Shell</span><span class="seg"><span class="on">PowerShell</span><span>pwsh</span><span>cmd</span><span>WSL</span></span></div>
+        </div>
+      </article>
+
+      <article class="cell w2">
+        <h3>Updates itself</h3>
+        <p>Veal checks for new versions when it opens and installs them when you say so.</p>
+        <div class="viz"><div class="toast"><span class="ic">&#8593;</span><span class="t"><b>A new version is ready</b>Install now or later.</span><span class="go">Install</span></div></div>
+      </article>
+
+      <article class="cell w2">
+        <h3>Fast to move around</h3>
+        <p>Jump between views without touching the mouse.</p>
+        <div class="viz keys"><div><span class="k">Ctrl 1</span>Terminal</div><div><span class="k">Ctrl 2</span>Files</div><div><span class="k">Ctrl 3</span>Tasks</div><div><span class="k">F2</span>Rename</div><div><span class="k">Ctrl S</span>Save</div></div>
+      </article>
+    </div>
+  </section>
+
+  <section aria-labelledby="inst">
+    <p class="eyebrow">Install in a minute</p>
+    <h2 id="inst">Three steps. <span>No admin.</span></h2>
+    <div class="steps">
+      <div class="step"><span class="n">1</span><h3>Download</h3><p>Grab <b>Veal_0.1.0_x64-setup.exe</b> from the latest GitHub release.</p></div>
+      <div class="step"><span class="n">2</span><h3>Run it</h3><p>If Windows says "Windows protected your PC", click <b>More info</b>, then <b>Run anyway</b>. The installer isn't code-signed yet.</p></div>
+      <div class="step"><span class="n">3</span><h3>Open Veal</h3><p>It installs just for you and adds Start menu and desktop shortcuts. Pin a project folder and open a terminal.</p></div>
+    </div>
+
+    <div class="finale">
+      <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><use href="#logo"/></svg>
+      <h2>Your agents deserve <i>a better home.</i></h2>
+      <a class="dl" href="https://github.com/TreeTheCreator/Veal/releases/latest" target="_blank" rel="noopener">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M6 10l6 6 6-6M4 20h16"/></svg>
+        Get Veal 0.1
+      </a>
+      <span class="fine">Windows 10 or 11, 64-bit &middot; WebView2 is fetched if missing</span>
+      <div class="stack"><span>Tauri 2</span><span>Rust</span><span>React</span><span>xterm.js</span><span>CodeMirror</span></div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const box = document.getElementById('stagebox'), win = document.getElementById('win');
+  const fit = () => { win.style.transform = `scale(${box.clientWidth / 1160})`; };
+  new ResizeObserver(fit).observe(box); fit();
+
+  const grid = document.getElementById('grid'), div = document.getElementById('divider'), grab = document.getElementById('grab'), hint = document.getElementById('hint');
+  let split = 58, dragging = false;
+  const place = () => { grid.style.setProperty('--split', split + '%'); grab.style.left = '50%'; };
+  const setFrom = x => {
+    const r = grid.getBoundingClientRect();
+    split = Math.min(78, Math.max(28, (x - r.left) / r.width * 100));
+    place();
+  };
+  const done = () => { grab.classList.add('gone'); hint.textContent = 'nice.'; };
+  div.addEventListener('pointerdown', e => { dragging = true; div.classList.add('drag'); div.setPointerCapture(e.pointerId); done(); });
+  div.addEventListener('pointermove', e => { if (dragging) setFrom(e.clientX); });
+  div.addEventListener('pointerup', () => { dragging = false; div.classList.remove('drag'); });
+  div.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { split = Math.min(78, Math.max(28, split + (e.key === 'ArrowLeft' ? -3 : 3))); place(); done(); e.preventDefault(); }
+  });
+  place();
+})();
+</script>
