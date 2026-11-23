@@ -69,6 +69,37 @@ export function insert(root: LayoutNode | null, p: PaneNode): LayoutNode {
   return { ...root, children };
 }
 
+/**
+ * Put `p` next to the pane `targetId` (plan-21 section 7): to its right for
+ * `row`, below it for `col`. Inside a split of that direction it joins as the
+ * next sibling and shares the target's weight; otherwise the target becomes
+ * a two-pane split. No such pane: `insert` places it.
+ */
+export function splitBeside(root: LayoutNode | null, targetId: number, p: PaneNode, dir: Dir): LayoutNode {
+  if (!root) return p;
+  const go = (node: LayoutNode): LayoutNode => {
+    if (node.type === "pane") return node.id === targetId ? split(dir, [node, p]) : node;
+    const at = node.children.findIndex((c) => c.type === "pane" && c.id === targetId);
+    if (at >= 0 && node.dir === dir) {
+      const children = node.children.slice();
+      children.splice(at + 1, 0, p);
+      const weights = node.weights.slice();
+      const half = weights[at] / 2;
+      weights.splice(at, 1, half, half);
+      return { ...node, children, weights };
+    }
+    let changed = false;
+    const children = node.children.map((c) => {
+      const r = go(c);
+      if (r !== c) changed = true;
+      return r;
+    });
+    return changed ? { ...node, children } : node;
+  };
+  const next = go(root);
+  return next === root ? insert(root, p) : next;
+}
+
 // Drop the leaf and its weight; a split left with one child collapses to that
 // child so the tree never holds a degenerate split.
 export function remove(root: LayoutNode | null, id: number): LayoutNode | null {

@@ -9,10 +9,11 @@
 //! section 6), and anything the user runs can already claim the `desktop`
 //! role or end the processes itself.
 
-use crate::protocol::{Level, Name, Target};
-use std::collections::HashMap;
+use crate::protocol::{AgentInfo, AgentStateKind, Level, Name, Target};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// What the daemon knows about one session beyond its shell.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,7 +32,34 @@ pub struct Entry {
     /// The agent kind `agent_start` launched.
     pub kind: Option<String>,
     pub mode: Level,
-    pub worktree: Option<PathBuf>,
+    pub worktree: Option<Worktree>,
+    /// For an orchestrated agent (`kind` set): its state (plan-21 section 3).
+    pub state: AgentStateKind,
+    pub quiet: bool,
+    /// The last state a hook reported; beats the screen.
+    pub hook: Option<AgentStateKind>,
+    /// The output burst the screen was last classified at.
+    pub classified_at: u64,
+    /// A level a hook reported (Shift+Tab in Claude); beats the command line.
+    pub hook_mode: Option<Level>,
+    /// `agent_prompt` submitted at this output count: the screen still shows
+    /// the old prompt until the child reacts, so `idle` is not read until
+    /// output moves on (or a while passes with none).
+    pub prompted: Option<(u64, Instant)>,
+}
+
+/// A child's own git worktree (plan-21 section 9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub repo: PathBuf,
+    pub branch: String,
+    /// The commit the branch started at, to tell whether it has work on it.
+    pub start: String,
+    /// `--keep-worktree` on stop: no cleanup.
+    pub keep: bool,
+    /// Veal made the branch, so it may delete it if nothing is on it.
+    pub created: bool,
 }
 
 impl Entry {
@@ -45,7 +73,51 @@ impl Entry {
             kind: None,
             mode: Level::Default,
             worktree: None,
+            state: AgentStateKind::Starting,
+            quiet: false,
+            hook: None,
+            classified_at: 0,
+            hook_mode: None,
+            prompted: None,
         }
+    }
+
+    /// The row `agent_list` shows for this session.
+    pub fn info(&self, key: &str) -> AgentInfo {
+        AgentInfo {
+            key: key.to_string(),
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            state: self.state,
+            quiet: self.quiet,
+            mode: self.mode,
+            parent: self.parent.clone(),
+            parent_ended: self.parent_ended.clone(),
+            worktree: self.worktree.as_ref().map(|w| w.path.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+/// At most `limit` events per caller per kind in any `window` (plan-21
+/// section 6: 6 starts and 10 prompts a minute).
+#[derive(Default)]
+pub struct RateLimiter {
+    seen: Mutex<HashMap<(String, &'static str), VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    /// Records the event and says whether it was allowed.
+    pub fn allow(&self, caller: &str, what: &'static str, limit: usize, window: Duration, now: Instant) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        let q = seen.entry((caller.to_string(), what)).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            q.pop_front();
+        }
+        if q.len() >= limit {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 }
 
@@ -69,6 +141,16 @@ pub struct Orchestra {
     inner: Mutex<Inner>,
 }
 
+/// A new session key, a version 4 UUID like the app makes.
+pub fn new_key() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("the OS random source");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
 /// 32 random bytes, as hex.
 pub fn new_token() -> String {
     let mut bytes = [0u8; 32];
@@ -84,7 +166,15 @@ impl Orchestra {
     /// A new session called `key` is about to start: a fresh entry and token,
     /// replacing whatever an earlier session of that key left.
     pub fn fresh(&self, key: &str) -> String {
+        self.fresh_with(key, |_| {})
+    }
+
+    /// `fresh`, with the entry set up before the token exists, so a child
+    /// can never be seen without its parent and depth (plan-21 task 4).
+    pub fn fresh_with(&self, key: &str, setup: impl FnOnce(&mut Entry)) -> String {
         let token = new_token();
+        let mut entry = Entry::new(token.clone());
+        setup(&mut entry);
         let mut inner = self.lock();
         if let Some(old) = inner.by_key.remove(key) {
             if let Some(t) = old.token {
@@ -92,8 +182,22 @@ impl Orchestra {
             }
         }
         inner.by_token.insert(token.clone(), key.to_string());
-        inner.by_key.insert(key.to_string(), Entry::new(token.clone()));
+        inner.by_key.insert(key.to_string(), entry);
         token
+    }
+
+    /// Every entry, by key, sorted.
+    pub fn all(&self) -> Vec<(String, Entry)> {
+        let inner = self.lock();
+        let mut out: Vec<_> = inner.by_key.iter().map(|(k, e)| (k.clone(), e.clone())).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Whether a name is free among the children of `parent` (`None`: the
+    /// agents the user started).
+    pub fn name_free(&self, parent: Option<&str>, name: &Name) -> bool {
+        !self.lock().by_key.values().any(|e| e.parent.as_deref() == parent && e.name.as_ref() == Some(name) && e.depth > 0)
     }
 
     /// The session a token belongs to, while that session runs.
@@ -132,6 +236,8 @@ impl Orchestra {
         let mut inner = self.lock();
         let Some(entry) = inner.by_key.get_mut(key) else { return Vec::new() };
         let token = entry.token.take();
+        entry.state = AgentStateKind::Exited;
+        entry.quiet = false;
         let label = entry.name.as_ref().map_or_else(|| key.to_string(), |n| n.to_string());
         if let Some(t) = token {
             inner.by_token.remove(&t);
@@ -206,6 +312,14 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_ne!(a, new_token());
+    }
+
+    #[test]
+    fn a_new_key_is_a_uuid() {
+        let k = new_key();
+        assert!(crate::protocol::is_uuid(&k), "{k}");
+        assert_eq!(&k[14..15], "4");
+        assert_ne!(k, new_key());
     }
 
     #[test]
@@ -307,6 +421,45 @@ mod tests {
         assert_eq!(o.resolve(&Caller::User, &t("helper")), None, "two have it");
         let key = "0f8fad5b-d9cb-469f-a165-70867728950e";
         assert_eq!(o.resolve(&a, &t(key)).as_deref(), Some(key), "a key is taken as given");
+    }
+
+    #[test]
+    fn a_child_is_set_up_before_its_token_works() {
+        let o = Orchestra::default();
+        let t = o.fresh_with("c", |e| {
+            e.parent = Some("p".into());
+            e.depth = 1;
+        });
+        let e = o.get(&o.key_for_token(&t).unwrap()).unwrap();
+        assert_eq!((e.parent.as_deref(), e.depth), (Some("p"), 1));
+    }
+
+    #[test]
+    fn names_are_unique_per_parent() {
+        let o = Orchestra::default();
+        let n = Name::try_from("helper".to_string()).unwrap();
+        o.fresh_with("c", |e| {
+            e.parent = Some("p".into());
+            e.name = Some(n.clone());
+            e.depth = 1;
+        });
+        assert!(!o.name_free(Some("p"), &n));
+        assert!(o.name_free(Some("q"), &n));
+        assert!(o.name_free(None, &n));
+    }
+
+    #[test]
+    fn the_rate_limit_slides() {
+        let r = RateLimiter::default();
+        let t0 = Instant::now();
+        let min = Duration::from_secs(60);
+        for i in 0..6 {
+            assert!(r.allow("a", "start", 6, min, t0 + Duration::from_secs(i)), "{i}");
+        }
+        assert!(!r.allow("a", "start", 6, min, t0 + Duration::from_secs(10)), "7th in a minute");
+        assert!(r.allow("b", "start", 6, min, t0 + Duration::from_secs(10)), "another caller");
+        assert!(r.allow("a", "prompt", 6, min, t0 + Duration::from_secs(10)), "another kind");
+        assert!(r.allow("a", "start", 6, min, t0 + Duration::from_secs(60)), "the first has aged out");
     }
 
     #[test]

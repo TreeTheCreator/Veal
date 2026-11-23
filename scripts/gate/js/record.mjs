@@ -124,6 +124,71 @@ const scenarios = {
   },
 };
 
+// Agent state fixtures (plan-21 task 6): `L` events label the state a person
+// would say the agent is in at that point, from what the scenario did, not
+// from the screen rules under test. core/src/agents/screens.rs replays them.
+const label = (state) => { events.push(["L", Buffer.from(state)]); console.log(`--- ${state}\n${screen()}`); };
+
+scenarios["states-claude"] = async () => {
+  await idle(1500);
+  // Manual mode, so the write below has to ask whatever mode the user runs in.
+  send("claude --permission-mode manual\r");
+  await until((s) => /trust|\? for shortcuts|Try "|Welcome|shift\+tab/i.test(s), 45000, "claude start");
+  await idle(1500);
+  if (/Yes, I trust/i.test(screen())) {
+    label("blocked"); // asks the user before it will start
+    send("\r");
+    await idle(4000);
+  }
+  await idle(2500);
+  label("idle");
+  // A tool that needs permission: it stops and asks.
+  await type("Use your Write tool to create a file named veal-state-test.txt containing the single word hi. Do not use any other tool.");
+  await sleep(300);
+  send("\r");
+  await sleep(1200);
+  label("working");
+  await until((s) => /Do you want/i.test(s), 90000, "a permission prompt");
+  await idle(1500);
+  label("blocked");
+  send("\x1b"); // refuse
+  await idle(4000, 60000);
+  label("idle");
+  // A long answer with no tools: working for a while, then idle.
+  await type("Without using any tools, write a numbered list of 40 one-line facts about tea, then stop.");
+  await sleep(300);
+  send("\r");
+  await sleep(2500);
+  label("working");
+  await sleep(2500);
+  label("working");
+  await idle(6000, 180000);
+  label("idle");
+  await type("/exit");
+  await sleep(300);
+  send("\r");
+  await idle(3000, 20000);
+};
+
+scenarios["states-opencode"] = async () => {
+  await idle(1500);
+  send("opencode\r");
+  await until((s) => /ctrl\+p commands/.test(s), 60000, "opencode start");
+  await idle(3000, 30000);
+  label("idle");
+  await type("Without using any tools, write a numbered list of 40 one-line facts about tea, then stop.");
+  await sleep(300);
+  send("\r");
+  await sleep(2500);
+  label("working");
+  await idle(6000, 180000);
+  label("idle");
+  send("\x03");
+  await sleep(500);
+  send("\x03");
+  await idle(2000, 10000);
+};
+
 const SHORT_PROMPT = "Without using any tools, write a numbered list of 45 one-line facts about terminal emulators, then stop.";
 
 async function claudeRun(doResize, prompts = [SHORT_PROMPT]) {

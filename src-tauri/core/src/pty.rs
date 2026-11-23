@@ -56,6 +56,9 @@ pub struct SpawnOptions {
     /// read: the folder holding `vl.exe`, so it resolves in every pane with
     /// no global install (plan-21 section 4).
     pub path_front: Option<std::path::PathBuf>,
+    /// Arguments for `shell`: an agent started by `agent_start` runs as the
+    /// pane's program with its flags (plan-21 task 4).
+    pub args: Option<Vec<String>>,
 }
 
 struct PtyHandle {
@@ -129,10 +132,19 @@ fn size(cols: u16, rows: u16) -> PtySize {
 /// Whether a bare program name resolves on PATH. On Windows `pwsh` finds
 /// `pwsh.exe`, as CreateProcess would.
 fn on_path(program: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|d| {
-        d.join(program).is_file() || (cfg!(windows) && d.join(format!("{program}.exe")).is_file())
-    })
+    on_path_in(program, std::env::var_os("PATH").as_deref(), None)
+}
+
+/// `on_path` against a pane's own `PATH`, trying each `PATHEXT` extension as
+/// portable-pty will: an agent installed by npm is `claude.cmd` (plan-21).
+fn on_path_in(program: &str, path: Option<&std::ffi::OsStr>, pathext: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = path else { return false };
+    let exts: Vec<String> = match pathext.and_then(|p| p.to_str()) {
+        Some(p) if cfg!(windows) => p.split(';').filter(|e| e.starts_with('.')).map(str::to_string).collect(),
+        _ if cfg!(windows) => vec![".exe".into()],
+        _ => Vec::new(),
+    };
+    std::env::split_paths(path).any(|d| d.join(program).is_file() || exts.iter().any(|e| d.join(format!("{program}{e}")).is_file()))
 }
 
 /// Undo an inherited "ignore Ctrl+C" (plan-19). Windows passes that setting
@@ -162,12 +174,12 @@ pub fn default_shell() -> String {
 
 /// A shell that cannot be found is named plainly (plan-16), not as the
 /// `CreateProcessW` debug string portable-pty would produce.
-fn check_shell(shell: &str) -> Result<(), String> {
+fn check_shell(shell: &str, cmd: &CommandBuilder) -> Result<(), String> {
     let is_path = shell.contains(['\\', '/']);
     if is_path && !std::path::Path::new(shell).is_file() {
         return Err(format!("{shell}: not found"));
     }
-    if !is_path && !on_path(shell) {
+    if !is_path && !on_path_in(shell, cmd.get_env("PATH"), cmd.get_env("PATHEXT")) {
         return Err(format!("{shell} is not on PATH"));
     }
     Ok(())
@@ -284,6 +296,26 @@ impl PtyRegistry {
         Ok(Opened { id, client: FIRST_CLIENT, exit: None, agent: None })
     }
 
+    /// Start a new session called `key` with no client attached: an agent an
+    /// agent started (plan-21 task 4). The app attaches when it adds its
+    /// pane; until then the session answers terminal queries itself.
+    pub fn open_detached(
+        self: &Arc<Self>,
+        key: &str,
+        opts: SpawnOptions,
+        make_env: impl FnOnce() -> Vec<(String, String)>,
+        on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
+    ) -> Result<u32, String> {
+        let _one_at_a_time = self.opening.lock().unwrap_or_else(|p| p.into_inner());
+        if self.id_of(key).is_some() {
+            return Err(format!("a session called {key} already exists"));
+        }
+        if self.live_count() >= MAX_SESSIONS {
+            return Err(format!("already running {MAX_SESSIONS} terminals"));
+        }
+        self.start(Some(key.to_string()), opts, make_env(), None, on_exit)
+    }
+
     /// Every session, running or exited, oldest first.
     pub fn list(&self) -> Vec<SessionInfo> {
         let sessions = self.sessions.lock().unwrap();
@@ -364,12 +396,8 @@ impl PtyRegistry {
             return Err(format!("no such directory: {}", opts.cwd));
         }
         let shell = opts.shell.unwrap_or_else(default_shell);
-        check_shell(&shell)?;
-        let pair = native_pty_system()
-            .openpty(size(opts.cols, opts.rows))
-            .map_err(|e| e.to_string())?;
-
         let mut cmd = CommandBuilder::new(&shell);
+        cmd.args(opts.args.iter().flatten());
         cmd.cwd(&opts.cwd);
         // A fresh environment, not this process's: a long-lived daemon would
         // otherwise hand new panes the PATH from when it started.
@@ -403,6 +431,11 @@ impl PtyRegistry {
                 cmd.env("PATH", joined);
             }
         }
+        // Checked against the pane's own PATH, which the daemon's may lag.
+        check_shell(&shell, &cmd)?;
+        let pair = native_pty_system()
+            .openpty(size(opts.cols, opts.rows))
+            .map_err(|e| e.to_string())?;
 
         let mut child = pair
             .slave
@@ -767,6 +800,7 @@ mod tests {
             shell: Some(echo_shell()),
             env_overlay: None,
             path_front: None,
+            args: None,
         }
     }
 
@@ -896,6 +930,7 @@ mod tests {
                     shell: Some(echo_shell()),
                     env_overlay: None,
                     path_front: None,
+                    args: None,
                 },
                 move |id| {
                     let _ = ready_tx.send(id);
@@ -980,6 +1015,7 @@ mod tests {
                     shell: Some(echo_shell()),
                     env_overlay: None,
                     path_front: None,
+                    args: None,
                 },
                 |_| {},
                 |_, _| {},
@@ -1006,6 +1042,7 @@ mod tests {
                     shell: Some(echo_shell()),
                     env_overlay: None,
                     path_front: None,
+                    args: None,
                 },
                 proxy_env(&resolved, None),
                 move |id| {
@@ -1053,6 +1090,7 @@ mod tests {
                         shell: Some(echo_shell()),
                         env_overlay: overlay,
                         path_front: None,
+                        args: None,
                     },
                     move |id| {
                         let _ = ready_tx.send(id);
@@ -1087,7 +1125,7 @@ mod tests {
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let spawn = |shell: &str| {
             registry.spawn(
-                SpawnOptions { cwd: cwd.clone(), cols: 80, rows: 24, shell: Some(shell.into()), env_overlay: None, path_front: None },
+                SpawnOptions { cwd: cwd.clone(), cols: 80, rows: 24, shell: Some(shell.into()), env_overlay: None, path_front: None, args: None },
                 |_| {},
                 |_, _| {},
             )

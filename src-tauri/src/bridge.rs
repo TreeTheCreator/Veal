@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use veal_core::client::{self, Client, Sink, StartError};
-use veal_core::protocol::{ClientMsg, DaemonMsg, ReplyBody, SessionInfo};
+use veal_core::protocol::{AgentInfo, ClientMsg, DaemonMsg, ReplyBody, SessionInfo, Split, WorktreeInfo};
 use veal_core::session::OUTBOX_CAP;
 use veal_core::vlog;
 
@@ -35,6 +35,18 @@ struct PtyData {
 struct PtyAgent {
     id: u32,
     agent: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct SessionKey {
+    key: String,
+}
+
+/// An orchestrated agent's row (plan-21 task 8), for badges and placement.
+#[derive(Clone, Serialize)]
+struct AgentStateEvent {
+    info: AgentInfo,
+    split: Option<Split>,
 }
 
 /// What a pane gets back from `pty_open`.
@@ -247,12 +259,19 @@ impl Sink for BridgeSink {
                     let _ = self.shared.app.emit("pty-agent", PtyAgent { id, agent });
                 }
             }
-            // Plan-20's phone uses these; this window learns of sessions at boot.
-            // `agent_state` drives badges and placement in plan-21 task 8.
-            DaemonMsg::SessionAdded { .. }
-            | DaemonMsg::SessionRemoved { .. }
-            | DaemonMsg::AgentState { .. }
-            | DaemonMsg::Reply { .. } => {}
+            // An agent started another (plan-21 task 8): the page adds a pane
+            // for a live session it has none for, and closes one whose
+            // session was stopped.
+            DaemonMsg::SessionAdded { key } => {
+                let _ = self.shared.app.emit("pty-session-added", SessionKey { key });
+            }
+            DaemonMsg::SessionRemoved { key } => {
+                let _ = self.shared.app.emit("pty-session-removed", SessionKey { key });
+            }
+            DaemonMsg::AgentState { info, split } => {
+                let _ = self.shared.app.emit("pty-agent-state", AgentStateEvent { info, split });
+            }
+            DaemonMsg::Reply { .. } => {}
         }
     }
 
@@ -281,6 +300,9 @@ pub struct Bridge {
     /// Sessions on a daemon of another protocol, from the last connect; the
     /// mismatch prompt asks for it (plan-19 7.5).
     mismatch: Mutex<Option<usize>>,
+    /// "Agents may start agents" (plan-21 section 6), sent again on every
+    /// connect: a restarted daemon starts with it off.
+    agents_may_start: AtomicBool,
 }
 
 impl Bridge {
@@ -297,6 +319,7 @@ impl Bridge {
             theme: Mutex::new(None),
             keep_on_close: AtomicBool::new(false),
             mismatch: Mutex::new(None),
+            agents_may_start: AtomicBool::new(false),
         }
     }
 
@@ -351,6 +374,7 @@ impl Bridge {
         if let Some((fg, bg)) = *self.theme.lock().unwrap() {
             c.send(ClientMsg::Theme { fg, bg });
         }
+        c.send(ClientMsg::Settings { agents_may_start: self.agents_may_start.load(Ordering::SeqCst) });
         *self.shared.client.lock().unwrap() = Some(Arc::clone(&c));
         Ok(c)
     }
@@ -392,6 +416,36 @@ impl Bridge {
             let _ = self.shared.app.emit("pty-exit", PtyExit { id, code });
         }
         Ok(OpenedPane { id, client, exited, code, agent })
+    }
+
+    /// The setting changed, or the page just loaded it.
+    pub async fn set_agents_may_start(&self, on: bool) -> Result<(), String> {
+        self.agents_may_start.store(on, Ordering::SeqCst);
+        self.client().await?.request(ClientMsg::Settings { agents_may_start: on }).await.map(|_| ())
+    }
+
+    /// Every agent started through the daemon, with its parent.
+    pub async fn agent_list(&self) -> Result<Vec<AgentInfo>, String> {
+        match self.client().await?.request(ClientMsg::AgentList).await? {
+            ReplyBody::AgentList { agents } => Ok(agents),
+            other => Err(format!("unexpected reply to agent_list: {other:?}")),
+        }
+    }
+
+    /// Agents' worktrees, in use and kept (plan-21 section 9).
+    pub async fn worktrees(&self) -> Result<Vec<WorktreeInfo>, String> {
+        match self.client().await?.request(ClientMsg::Worktrees).await? {
+            ReplyBody::Worktrees { worktrees } => Ok(worktrees),
+            other => Err(format!("unexpected reply to worktrees: {other:?}")),
+        }
+    }
+
+    pub async fn worktree_remove(&self, path: String, force: bool) -> Result<(), String> {
+        match self.client().await?.request(ClientMsg::WorktreeRemove { path, force }).await? {
+            ReplyBody::Ok => Ok(()),
+            ReplyBody::Denied { reason } => Err(format!("denied: {reason:?}")),
+            other => Err(format!("unexpected reply to worktree_remove: {other:?}")),
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<SessionInfo>, String> {

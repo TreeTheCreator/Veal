@@ -9,6 +9,7 @@ import { AGENTS } from "../pty";
 import { SHELL_CHOICES, useSettings, type CloseWithAgents, type ShellChoice } from "../settings/store";
 import { TAB_LABEL, useUi } from "../ui";
 import { ProxySettings } from "./ProxySettings";
+import { AgentSettings } from "./AgentSettings";
 
 const CLOSE_CHOICES: Array<[CloseWithAgents, string]> = [
   ["ask", "Ask"],
@@ -66,6 +67,7 @@ export function SettingsView() {
             ))}
           </div>
         </div>
+        <AgentSettings />
         <div className="srow">
           <div className="lbl"><b>New projects go in</b><span>Used when you leave the root directory blank</span></div>
           <span className="mono">{home}</span>

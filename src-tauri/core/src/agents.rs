@@ -17,6 +17,10 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::pty::PtyRegistry;
 
+pub mod perms;
+pub mod screens;
+pub mod state;
+
 /// Exe stems (lowercase, no extension) that count as an agent.
 pub const AGENTS: [&str; 8] = ["claude", "codex", "aider", "gemini", "copilot", "amp", "goose", "opencode"];
 /// Interpreters whose *script* decides: `node …\gemini.js` is gemini.
@@ -129,12 +133,20 @@ pub fn descendants<'a>(idx: &HashMap<u32, Vec<&'a Proc>>, root: u32) -> Vec<&'a 
     out
 }
 
-/// Which agent, if any, runs under `root` (the pane's shell). Nearest wins.
-/// `tick` inlines this to share one index across panes.
+/// `root` itself, then everything under it, nearest first. A pane an agent
+/// started runs the agent as its program, so the root counts (plan-21).
+fn root_and_descendants<'a>(table: &'a [Proc], idx: &HashMap<u32, Vec<&'a Proc>>, root: u32) -> Vec<&'a Proc> {
+    let mut out: Vec<&Proc> = table.iter().filter(|p| p.pid == root).take(1).collect();
+    out.extend(descendants(idx, root));
+    out
+}
+
+/// Which agent, if any, runs in or under `root` (the pane's program).
+/// Nearest wins. `tick` inlines this to share one index across panes.
 #[cfg(test)]
 pub fn detect(table: &[Proc], root: u32) -> Option<&'static str> {
     let idx = children_index(table);
-    descendants(&idx, root).into_iter().find_map(agent_of)
+    root_and_descendants(table, &idx, root).into_iter().find_map(agent_of)
 }
 
 /// Runs `detect` for every pane and calls `sink` only for panes whose
@@ -148,7 +160,7 @@ pub fn tick(
     let idx = children_index(table);
     let mut seen = HashMap::with_capacity(panes.len());
     for &(id, pid) in panes {
-        let now = descendants(&idx, pid).into_iter().find_map(agent_of);
+        let now = root_and_descendants(table, &idx, pid).into_iter().find_map(agent_of);
         let before = last.get(&id).copied().unwrap_or(None);
         if now != before {
             sink(PaneAgent { id, agent: now.map(str::to_string) });
@@ -176,6 +188,16 @@ fn snapshot(sys: &mut System) -> Vec<Proc> {
             start: p.start_time(),
         })
         .collect()
+}
+
+/// The nearest agent process under `root` and its kind, from a fresh look
+/// at the process table: what `agent_start` reads a parent's permission
+/// level from (plan-21 section 8). Costs one refresh, about 20 ms.
+pub fn agent_process(root: u32) -> Option<(&'static str, Proc)> {
+    let mut sys = System::new();
+    let table = snapshot(&mut sys);
+    let idx = children_index(&table);
+    root_and_descendants(&table, &idx, root).into_iter().find_map(|p| agent_of(p).map(|a| (a, p.clone())))
 }
 
 /// Starts the poller thread. Idle (no panes) ticks skip the refresh.
@@ -228,6 +250,15 @@ mod tests {
         assert_eq!(stem(r"C:\x\claude.exe"), "claude");
         assert_eq!(stem("Claude"), "claude");
         assert_eq!(stem(r"C:\npm\node_modules\@google\gemini-cli\dist\gemini.js"), "gemini");
+    }
+
+    #[test]
+    fn a_pane_whose_program_is_the_agent_is_detected() {
+        // `vl agent start` runs the agent as the pane's program (plan-21).
+        let t = vec![p(1, None, "claude.exe", &["claude"]), p(2, Some(1), "bash.exe", &["bash"]), p(3, None, "pwsh.exe", &["pwsh"])];
+        assert_eq!(detect(&t, 1), Some("claude"));
+        assert_eq!(detect(&t, 3), None);
+        assert!(agent_process(u32::MAX).is_none(), "no such process");
     }
 
     #[test]
@@ -354,6 +385,7 @@ mod tests {
                     shell: Some(shell.into()),
                     env_overlay: None,
                     path_front: None,
+                    args: None,
                 },
                 move |id| {
                     let _ = tx.send(id);

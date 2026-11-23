@@ -32,6 +32,8 @@ interface SettingsState {
   /** `no_proxy` for new panes, comma separated; applies in every mode. */
   proxyBypass: string;
   closeWithAgents: CloseWithAgents;
+  /** Plan-21: an agent in a pane may start, prompt and stop agents in new panes. */
+  agentsMayStart: boolean;
   /** Loads every key; returns the raw map so the caller can read `layout` too. */
   load(): Promise<Record<string, string>>;
   setTheme(theme: Theme): void;
@@ -41,6 +43,7 @@ interface SettingsState {
   setProxyPort(port: string): void;
   setProxyBypass(bypass: string): void;
   setCloseWithAgents(choice: CloseWithAgents): void;
+  setAgentsMayStart(on: boolean): void;
 }
 
 export const isTheme = (v: string | undefined): v is Theme => v === "system" || v === "dark" || v === "light";
@@ -72,6 +75,7 @@ export const useSettings = create<SettingsState>((set) => ({
   proxyPort: "",
   proxyBypass: DEFAULT_BYPASS,
   closeWithAgents: "ask",
+  agentsMayStart: false,
 
   async load() {
     const all = await db.settingsGetAll();
@@ -91,6 +95,7 @@ export const useSettings = create<SettingsState>((set) => ({
       proxyPort: all.proxy_port ?? "",
       proxyBypass: all.proxy_bypass ?? DEFAULT_BYPASS,
       closeWithAgents: isCloseWithAgents(all.close_with_agents) ? all.close_with_agents : "ask",
+      agentsMayStart: all.agents_may_start === "1",
     });
     return all;
   },
@@ -123,6 +128,10 @@ export const useSettings = create<SettingsState>((set) => ({
   setCloseWithAgents(closeWithAgents) {
     set({ closeWithAgents });
     persist("close_with_agents", closeWithAgents);
+  },
+  setAgentsMayStart(agentsMayStart) {
+    set({ agentsMayStart });
+    persist("agents_may_start", agentsMayStart ? "1" : "0");
   },
 }));
 

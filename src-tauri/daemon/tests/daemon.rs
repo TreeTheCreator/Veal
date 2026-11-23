@@ -478,6 +478,16 @@ async fn vl_in_a_pane() {
     run("vl pane run . dir & if errorlevel 3 if not errorlevel 4 set /a 110+1".into());
     screen.wait_for(s, "111", 15).await;
     assert!(screen.text(s).contains("Agents may start agents"), "a denial says why");
+    run("vl agent list && set /a 550+5".into());
+    screen.wait_for(s, "555", 15).await;
+    assert!(screen.text(s).contains("no agents"));
+    run("vl agent start helper --kind claude & if errorlevel 3 if not errorlevel 4 set /a 660+6".into());
+    screen.wait_for(s, "666", 15).await;
+    run("vl --skill | find \"--worktree\" >nul && set /a 880+8".into());
+    screen.wait_for(s, "888", 15).await;
+    // A hook in a pane Veal did not start an agent in: accepted, silent.
+    run("echo {} | vl hook Stop && set /a 990+9".into());
+    screen.wait_for(s, "999", 15).await;
     c.shutdown(Duration::from_secs(3)).await;
 }
 
@@ -495,4 +505,14 @@ fn vl_outside_veal_says_so() {
     let help = std::process::Command::new(env!("CARGO_BIN_EXE_vl")).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&help.stdout).contains("vl pane read"));
+    // A hook outside Veal does nothing, says nothing, and never fails.
+    let hook = std::process::Command::new(env!("CARGO_BIN_EXE_vl"))
+        .args(["hook", "Stop"])
+        .env_remove("VEAL_PIPE")
+        .env_remove("VEAL_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(hook.status.code(), Some(0));
+    assert!(hook.stdout.is_empty() && hook.stderr.is_empty());
 }

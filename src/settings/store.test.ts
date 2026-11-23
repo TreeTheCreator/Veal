@@ -126,3 +126,17 @@ describe("proxy mode and its migration (plan-18)", () => {
     expect((await load({ proxy_mode: "system", proxy_bypass: ".corp" })).proxyBypass).toBe(".corp");
   });
 });
+
+describe("agents may start agents (plan-21 section 6)", () => {
+  it("is off unless saved on, and writes through", async () => {
+    settingsGetAll.mockResolvedValueOnce({});
+    await useSettings.getState().load();
+    expect(useSettings.getState().agentsMayStart).toBe(false);
+    settingsGetAll.mockResolvedValueOnce({ agents_may_start: "1" });
+    await useSettings.getState().load();
+    expect(useSettings.getState().agentsMayStart).toBe(true);
+    useSettings.getState().setAgentsMayStart(false);
+    expect(settingsSet).toHaveBeenCalledWith("agents_may_start", "0");
+    expect(useSettings.getState().agentsMayStart).toBe(false);
+  });
+});

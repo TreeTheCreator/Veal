@@ -235,6 +235,19 @@ pub enum ClientMsg {
         #[serde(default)]
         keep_worktree: bool,
     },
+    /// The app's settings the daemon acts on. User role only.
+    Settings { agents_may_start: bool },
+    /// From `vl hook <event>` in the caller's own pane: what an installed
+    /// agent hook said (plan-21 task 9). Exact, so it beats the screen.
+    Hook {
+        state: Option<AgentStateKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<Level>,
+    },
+    /// Worktrees Veal made: the live children's and the kept ones.
+    Worktrees,
+    /// Remove a kept worktree; `force` throws away uncommitted changes.
+    WorktreeRemove { path: String, force: bool },
 }
 
 impl ClientMsg {
@@ -251,6 +264,9 @@ impl ClientMsg {
                 | ClientMsg::PaneRun { .. }
                 | ClientMsg::AgentList
                 | ClientMsg::AgentStop { .. }
+                | ClientMsg::Hook { .. }
+                | ClientMsg::Worktrees
+                | ClientMsg::WorktreeRemove { .. }
         )
     }
 }
@@ -433,6 +449,22 @@ pub struct AgentInfo {
     pub worktree: Option<String>,
 }
 
+/// One row of `worktrees`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub repo: String,
+    pub branch: String,
+    /// The agent it was made for.
+    pub agent: String,
+    /// The session using it, while one is.
+    pub key: Option<String>,
+    /// Files with uncommitted changes: what a forced remove would lose.
+    pub dirty: Vec<String>,
+    /// Commits on the branch since it started; the branch keeps them.
+    pub ahead: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ReplyBody {
@@ -452,6 +484,7 @@ pub enum ReplyBody {
     Text { text: String },
     /// A wait ran out. `state` is the last one seen, for `agent_wait`.
     Timeout { state: Option<AgentStateKind>, quiet: bool },
+    Worktrees { worktrees: Vec<WorktreeInfo> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -460,9 +493,10 @@ pub enum DaemonMsg {
     Reply { id: u64, result: Result<ReplyBody, String> },
     Exit { key: String, code: Option<i32> },
     Agent { key: String, agent: Option<String> },
-    /// An orchestrated agent's state, on start, on change and when its
-    /// parent ends (plan-21 section 2).
-    AgentState { key: String, state: AgentStateKind, quiet: bool, parent: Option<String>, mode: Level },
+    /// An orchestrated agent's row, on start, on state change and when its
+    /// parent ends (plan-21 section 2). `split` is set on the first one,
+    /// sent before `session_added`, so the app places the pane by its parent.
+    AgentState { info: AgentInfo, split: Option<Split> },
     SessionAdded { key: String },
     SessionRemoved { key: String },
 }
@@ -616,6 +650,11 @@ mod tests {
             ClientMsg::PaneRun { target: target("sh"), command: "cargo test".into() },
             ClientMsg::AgentList,
             ClientMsg::AgentStop { target: target("helper"), keep_worktree: true },
+            ClientMsg::Settings { agents_may_start: true },
+            ClientMsg::Hook { state: Some(AgentStateKind::Idle), mode: None },
+            ClientMsg::Hook { state: None, mode: Some(Level::Plan) },
+            ClientMsg::Worktrees,
+            ClientMsg::WorktreeRemove { path: "C:\\wt".into(), force: false },
         ];
         for (i, msg) in requests.into_iter().enumerate() {
             let req = Request { id: i as u64, msg };
@@ -671,11 +710,32 @@ mod tests {
             DaemonMsg::Reply { id: 11, result: Ok(ReplyBody::Timeout { state: Some(AgentStateKind::Working), quiet: false }) },
             DaemonMsg::Reply { id: 12, result: Ok(ReplyBody::Timeout { state: None, quiet: false }) },
             DaemonMsg::AgentState {
-                key: KEY.into(),
-                state: AgentStateKind::Blocked,
-                quiet: false,
-                parent: Some("p".into()),
-                mode: Level::Default,
+                info: AgentInfo {
+                    key: KEY.into(),
+                    name: Some(name("h")),
+                    kind: Some("codex".into()),
+                    state: AgentStateKind::Blocked,
+                    quiet: false,
+                    mode: Level::Default,
+                    parent: Some("p".into()),
+                    parent_ended: None,
+                    worktree: None,
+                },
+                split: Some(Split::Down),
+            },
+            DaemonMsg::Reply {
+                id: 13,
+                result: Ok(ReplyBody::Worktrees {
+                    worktrees: vec![WorktreeInfo {
+                        path: "C:\\wt".into(),
+                        repo: "C:\\r".into(),
+                        branch: "b".into(),
+                        agent: "h".into(),
+                        key: None,
+                        dirty: vec!["a.txt".into()],
+                        ahead: 2,
+                    }],
+                }),
             },
         ];
         for msg in replies {

@@ -45,6 +45,10 @@ const sigPath = join(dir, `${installer}.sig`);
 // and publish a signature that does not match the new installer.
 rmSync(sigPath, { force: true });
 
+// Agents' permission flags still mean what perms.rs says (plan-21 task 5).
+console.log("Checking agents' permission flags…");
+run("node", ["scripts/check-agent-flags.mjs"]);
+
 console.log(`Building Veal ${version}…`);
 // `pnpm bundle` merges tauri.bundle.conf.json, which adds the daemon
 // (plan-19 7.1). A plain `tauri build` would ship an installer without it.

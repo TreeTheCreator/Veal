@@ -1,6 +1,7 @@
 // Thin wrapper over the pty_* commands so components never call `invoke` directly.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AgentInfo, Split } from "./agents/store";
 import type { SessionInfo } from "./layout/sessions";
 import type { ProxyMode } from "./settings/store";
 
@@ -361,4 +362,74 @@ export async function openPty(opts: OpenOptions, onData: OnData): Promise<PtySes
       };
     },
   };
+}
+
+// ---- orchestration (plan-21 task 8) ----
+
+/** "Agents may start agents": sent on boot and on every change. */
+export function setAgentsMayStart(on: boolean): Promise<void> {
+  return invoke("agents_set_may_start", { on });
+}
+
+/** Every agent started through the daemon, with its parent. */
+export function listAgents(): Promise<AgentInfo[]> {
+  return invoke<AgentInfo[]>("agents_list");
+}
+
+/** One row of `worktrees_list` (plan-21 section 9). */
+export interface WorktreeInfo {
+  path: string;
+  repo: string;
+  branch: string;
+  agent: string;
+  /** The session using it; null once kept. */
+  key: string | null;
+  /** Uncommitted files: what a forced remove throws away. */
+  dirty: string[];
+  /** Commits on its branch; the branch keeps them. */
+  ahead: number;
+}
+
+export function listWorktrees(): Promise<WorktreeInfo[]> {
+  return invoke<WorktreeInfo[]>("worktrees_list");
+}
+
+export function removeWorktree(path: string, force: boolean): Promise<void> {
+  return invoke("worktree_remove", { path, force });
+}
+
+/** What the Settings row for an agent's hooks shows (plan-21 task 9). */
+export interface IntegrationStatus {
+  path: string;
+  installed: boolean;
+  preview: string;
+}
+
+export function integrationStatus(kind: "claude" | "codex"): Promise<IntegrationStatus> {
+  return invoke<IntegrationStatus>("integration_status", { kind });
+}
+
+/** Install or remove; answers what was done. */
+export function setIntegration(kind: "claude" | "codex", install: boolean): Promise<string> {
+  return invoke<string>("integration_set", { kind, install });
+}
+
+export function skillLinePresent(path: string): Promise<boolean> {
+  return invoke<boolean>("skill_line_present", { path });
+}
+
+export function addSkillLine(path: string): Promise<void> {
+  return invoke("skill_line_add", { path });
+}
+
+export function onSessionAdded(cb: (key: string) => void): Promise<UnlistenFn> {
+  return listen<{ key: string }>("pty-session-added", (e) => cb(e.payload.key));
+}
+
+export function onSessionRemoved(cb: (key: string) => void): Promise<UnlistenFn> {
+  return listen<{ key: string }>("pty-session-removed", (e) => cb(e.payload.key));
+}
+
+export function onAgentState(cb: (info: AgentInfo, split: Split | null) => void): Promise<UnlistenFn> {
+  return listen<{ info: AgentInfo; split: Split | null }>("pty-agent-state", (e) => cb(e.payload.info, e.payload.split));
 }

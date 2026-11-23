@@ -14,6 +14,7 @@ import { basename, normalizePath, tilde } from "../paths";
 import { selectActive, useProjects } from "../projects/store";
 import { CodeViewer } from "./CodeViewer";
 import { FileTree } from "./FileTree";
+import { AgentWorktrees } from "./AgentWorktrees";
 
 interface Menu {
   x: number;
@@ -153,6 +154,7 @@ export function FilesView({ visible }: { visible: boolean }) {
         <span className="hint">Right-click a row · F2 renames · Del moves to the Recycle Bin · Ctrl+S saves</span>
       </div>
       <div className="files">
+        <div className="files-left">
         <FileTree
           rows={rows}
           open={open}
@@ -169,6 +171,8 @@ export function FilesView({ visible }: { visible: boolean }) {
           onDelete={requestDelete}
           onCursor={onCursor}
         />
+        <AgentWorktrees visible={visible} />
+        </div>
         <CodeViewer
           active={visible}
           projectId={id}

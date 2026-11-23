@@ -7,7 +7,8 @@ mod watch;
 use db::{Db, Project};
 use tasks::{Status, Task, TasksLock};
 use bridge::{Bridge, OpenedPane};
-use veal_core::protocol::SessionInfo;
+use veal_core::integration;
+use veal_core::protocol::{AgentInfo, SessionInfo, WorktreeInfo};
 use veal_core::proxy;
 use watch::Watchers;
 use serde::Serialize;
@@ -160,6 +161,105 @@ async fn pty_replace_daemon(bridge: State<'_, Arc<Bridge>>) -> Result<(), String
 #[tauri::command(async)]
 fn pty_theme(bridge: State<'_, Arc<Bridge>>, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
     bridge.theme(fg, bg);
+}
+
+// ---- orchestration (plan-21 task 8) ----
+
+#[tauri::command(async)]
+async fn agents_set_may_start(bridge: State<'_, Arc<Bridge>>, on: bool) -> Result<(), String> {
+    bridge.set_agents_may_start(on).await
+}
+
+#[tauri::command(async)]
+async fn agents_list(bridge: State<'_, Arc<Bridge>>) -> Result<Vec<AgentInfo>, String> {
+    bridge.agent_list().await
+}
+
+#[tauri::command(async)]
+async fn worktrees_list(bridge: State<'_, Arc<Bridge>>) -> Result<Vec<WorktreeInfo>, String> {
+    bridge.worktrees().await
+}
+
+#[tauri::command(async)]
+async fn worktree_remove(bridge: State<'_, Arc<Bridge>>, path: String, force: bool) -> Result<(), String> {
+    bridge.worktree_remove(path, force).await
+}
+
+/// `vl.exe`, installed next to this exe.
+fn vl_path() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(exe.with_file_name("vl.exe"))
+}
+
+/// What the Settings row for an agent's hooks shows (plan-21 task 9).
+#[derive(Serialize)]
+struct IntegrationStatus {
+    path: String,
+    installed: bool,
+    preview: String,
+}
+
+#[tauri::command(async)]
+fn integration_status(kind: String) -> Result<IntegrationStatus, String> {
+    let path = integration::config_path(&kind).ok_or("no home folder")?;
+    Ok(IntegrationStatus {
+        installed: integration::installed(&kind, &path),
+        preview: integration::preview(&kind, &vl_path()?),
+        path: path.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command(async)]
+fn integration_set(kind: String, install: bool) -> Result<String, String> {
+    if !integration::KINDS.contains(&kind.as_str()) {
+        return Err(format!("no hooks for {kind}"));
+    }
+    let path = integration::config_path(&kind).ok_or("no home folder")?;
+    if install {
+        integration::install(&kind, &path, &vl_path()?)
+    } else {
+        integration::remove(&kind, &path)
+    }
+}
+
+/// The one line the Settings button adds to an agent's instructions file
+/// (plan-21 section 5).
+const SKILL_LINE: &str = "Inside Veal (`$VEAL_SESSION` set) run `vl --skill` for orchestration.";
+
+fn skill_target(path: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::PathBuf::from(path);
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if name != "CLAUDE.md" && name != "AGENTS.md" {
+        return Err("only CLAUDE.md or AGENTS.md".into());
+    }
+    Ok(p)
+}
+
+/// Whether the file already has the line.
+#[tauri::command(async)]
+fn skill_line_present(path: String) -> Result<bool, String> {
+    let p = skill_target(&path)?;
+    Ok(std::fs::read_to_string(p).is_ok_and(|t| t.contains("vl --skill")))
+}
+
+/// Append the line, on the user's click only.
+#[tauri::command(async)]
+fn skill_line_add(path: String) -> Result<(), String> {
+    let p = skill_target(&path)?;
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    if text.contains("vl --skill") {
+        return Ok(());
+    }
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let gap = if text.trim().is_empty() { "" } else { "\n" };
+    std::fs::write(&p, format!("{text}{sep}{gap}{SKILL_LINE}\n")).map_err(|e| e.to_string())
 }
 
 // ---- persistence (src/db.rs) ----
@@ -418,6 +518,14 @@ pub fn run() {
             pty_shutdown,
             pty_mismatch,
             pty_replace_daemon,
+            agents_set_may_start,
+            agents_list,
+            worktrees_list,
+            worktree_remove,
+            integration_status,
+            integration_set,
+            skill_line_present,
+            skill_line_add,
             proxy_resolve,
             projects_list,
             projects_add,

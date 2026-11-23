@@ -21,6 +21,7 @@ path = "src/bin/vl.rs"
 
 [dependencies]
 veal-core = { path = "../core" }
+serde = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 

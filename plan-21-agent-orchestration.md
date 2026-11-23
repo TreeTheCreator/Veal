@@ -1,8 +1,11 @@
 # Veal — plan for step 21: Agents drive the daemon
 
-Status: tasks 1–3 built 2026-11-23 on branch `agent-orchestration`
-(merged with `main` at v0.1.3, which has the daemon). Tasks 4–11 not
-started. Depends on step 20 (`plan-19-daemon.md`) sections 4–7: the protocol,
+Status: tasks 1–10 built 2026-11-23 on branch `agent-orchestration`
+(merged with `main` at v0.1.3, which has the daemon); task 11 done for
+`opencode` only. Not done yet: the live end-to-end runs with real `claude`
+and `codex` (6.10), a `codex` fixture (it isn't installed here), the 6-pane
+check at the minimum window size (8.7), the `vl --skill` manual check (10.4),
+and the other five kinds. Depends on step 20 (`plan-19-daemon.md`) sections 4–7: the protocol,
 session keys, the pipe and `core/client.rs`. Step 20 section 4 lists the new
 messages and points here.
 
@@ -73,6 +76,58 @@ Task 3:
   `tauri.bundle.conf.json` lists it in `externalBin`, and `release.mjs` fails
   if the installer doesn't install it. No release bundle has been built
   with it yet.
+
+Tasks 4–11:
+
+- **The setting comes by message, not from a file.** The window sends
+  `settings { agents_may_start }` on every connect and on change. Off denies
+  `agent_start`, `agent_prompt`, `agent_stop` and `pane_run` (`disabled`) for
+  every caller. `worktree_remove` is off for agents only, and reads still
+  work.
+- **The agent is the pane's program.** `SpawnOptions.shell` is the kind,
+  with the flags and `args` as arguments. An argument containing any of
+  `"%^&|<>!`, CR or LF is refused, because `claude.cmd` and the like run
+  through `cmd.exe`. Detection (`agents::root_and_descendants`) now counts
+  the pane's root process, so the badge and `CloseGuard` see these panes.
+- **The level comes from three places.** In order: a mode a hook reported,
+  then an orchestrated entry's own level, then the parent's command line
+  (`agents::agent_process`). A plain shell may ask for any level; an agent may
+  ask only for the same level or a stricter one.
+- **State.** A 250 ms tick thread in the daemon runs `state::next`: hook beats
+  screen beats quiet. After a submit, `idle` is held back until output moves
+  plus 500 ms, or for 10 s if nothing moves, so a wait doesn't return on the
+  screen from before the prompt. Waits are oneshot channels woken after
+  every change. An exited agent answers every wait, and `vl` exits 1 when a
+  wait ended in `exited` without asking for it.
+- **`agent_state` carries the whole `AgentInfo`** plus the requested split,
+  and attach does not carry state. The window seeds from `agent_list` when it
+  connects and follows the events after that.
+- **Worktrees.** Cleanup cases are `Removed`, `KeptBranch` and `Kept`. The
+  kept list is `kept.json` in the worktrees folder, beside the worktrees
+  themselves (`%LOCALAPPDATA%\Veal\worktrees`). A child's worktree is tidied
+  on `agent_stop` unless `--keep-worktree`, and when its session goes. The
+  Files panel's Open button opens a terminal pane there.
+- **Hooks.** Claude gets `UserPromptSubmit`, `Stop` and `Notification` hooks
+  in `settings.json`, each running `"<vl.exe>" hook <Event>`. The mode comes
+  from `permission_mode`. Codex has no per-event hooks, only `notify`, so it
+  gets `notify = ['<vl>', 'hook', 'codex'] # added by Veal` (turn complete →
+  idle). Remove restores the backup byte for byte if the file hasn't changed
+  since install, and otherwise takes out only Veal's entries. `serde_json`'s
+  `preserve_order` is on so a user's key order survives. That feature is
+  workspace-wide, so `tasks.json` extra fields now keep their file order too.
+- **Teaching.** `vl --skill` is `daemon/src/skill.md`. Settings appends the
+  one line to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` or the open
+  project's file, and only those.
+- **Flags check.** `check-agent-flags.mjs` reads the table from the
+  `agent_flags` cargo example and reads `--help` from stdout and stderr,
+  since opencode prints to stderr. Here it passes for claude and opencode;
+  the other kinds aren't installed.
+- **opencode.** Rules: `esc interrupt` → working, `ctrl+p commands` → idle.
+  No fixture has a permission prompt, so blocked has no rule. The recording
+  (opencode 1.17.18) got an "OpenCode 1.18.0 or newer is required to use the
+  free tier" reply instead of an answer, so the working stretch is short.
+  Worth recording again after an upgrade. Line breaks without bracketed paste
+  are still refused.
 
 ## Goal
 
@@ -564,10 +619,10 @@ a time:
 
 ## Known unknowns
 
-- Screen patterns for `aider`, `gemini`, `copilot`, `amp`, `goose`,
-  `opencode` until fixtures are recorded.
+- Screen patterns for `aider`, `gemini`, `copilot`, `amp`, `goose` until
+  fixtures are recorded; `opencode`'s blocked screen.
+- `codex`'s screen rules are unverified (no fixture yet).
 - Exact permission flag spellings per kind and version (checked by the script).
-- Codex hook support and its config path.
 - Herdr's actual socket format (not needed, but worth comparing).
 
 ## Rejected

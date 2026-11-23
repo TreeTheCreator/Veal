@@ -12,6 +12,10 @@ import { createResizeScheduler } from "../resize";
 import type { PaneNode } from "../layout/tree";
 import { basename, tilde } from "../paths";
 import { useLayout } from "../layout/store";
+import { dropPaneCols, setPaneCols } from "../layout/cols";
+import { badgeText, useAgents } from "../agents/store";
+import { labelFor } from "../agents/events";
+import { panes } from "../layout/tree";
 import { projectForCwd, useProjects } from "../projects/store";
 import { shellForSpawn, useSettings } from "../settings/store";
 import { terminalTheme, useEffectiveMode } from "../theme";
@@ -54,6 +58,11 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
   // Sidebar project name for the header; basename when the pane is elsewhere.
   const projectName = useProjects((s) => projectForCwd(s.projects, cwd)?.name ?? basename(cwd));
   const mode = useEffectiveMode();
+  // Started by another agent (plan-21 section 6): who, and at what level.
+  const orchestrated = useAgents((s) => s.byKey.get(sessionKey));
+  const savedParent = useAgents((s) => s.parentLabels.get(sessionKey));
+  const parentKey = orchestrated?.parent ?? null;
+  const startedBy = badgeText(orchestrated, savedParent ?? (parentKey ? labelFor(parentKey) : undefined));
 
   useEffect(() => {
     const host = hostRef.current;
@@ -136,6 +145,7 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
 
     fit.fit();
     const cols = term.cols || DEFAULT_COLS;
+    setPaneCols(id, cols);
     const rows = term.rows || DEFAULT_ROWS;
 
     let session: PtySession | null = null;
@@ -178,6 +188,7 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     const observer = new ResizeObserver(() => {
       if (disposed) return;
       fit.fit();
+      setPaneCols(id, term.cols);
       resizer.schedule({ cols: term.cols, rows: term.rows });
     });
     observer.observe(host);
@@ -233,6 +244,7 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
       disposed = true;
       offLost();
       observer.disconnect();
+      dropPaneCols(id);
       resizer.cancel();
       disposables.forEach((d) => d());
       // Only detaches: the shell ends when the pane leaves the layout (sessions.ts).
@@ -264,6 +276,25 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
         <span className={`badge ${accent}`} title={agent ? `${agent} running` : undefined}>
           {agent ?? "shell"}
         </span>
+        {startedBy && (
+          <button
+            className="badge started"
+            title={
+              parentKey
+                ? `Focus the pane that started this one · ${orchestrated?.state ?? ""}`
+                : `Its parent has ended; only you can prompt or stop it · ${orchestrated?.state ?? ""}`
+            }
+            disabled={!parentKey}
+            onClick={(e) => {
+              e.stopPropagation();
+              const { tree, focus } = useLayout.getState();
+              const parent = panes(tree).find((p) => p.session === parentKey);
+              if (parent) focus(parent.id);
+            }}
+          >
+            {startedBy}
+          </button>
+        )}
         <span className="pname">{projectName}</span>
         <span className="cwd" title={cwd}>{tilde(cwd)}</span>
         <button

@@ -18,6 +18,7 @@ import { Sidebar } from "./components/Sidebar";
 import { TasksView } from "./components/TasksView";
 import { Toast } from "./components/Toast";
 import { UpdateCard } from "./components/UpdateCard";
+import { startAgentEvents } from "./agents/events";
 import { parseAllFiles, startFilesPersistence } from "./files/persist";
 import { useFiles } from "./files/store";
 import { LAYOUT_KEY, parseLayout, serializeLayout, startLayoutPersistence } from "./layout/persist";
@@ -75,6 +76,8 @@ async function boot() {
   startLayoutPersistence();
   startFilesPersistence();
   startWatching();
+  // Agents starting agents (plan-21): panes, badges and the setting.
+  startAgentEvents();
 }
 
 export default function App() {

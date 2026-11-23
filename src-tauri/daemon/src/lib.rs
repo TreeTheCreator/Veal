@@ -4,6 +4,7 @@
 //! task per connection owns the pipe's write half; the PTY threads never
 //! touch the pipe.
 
+mod orch;
 #[cfg(windows)]
 pub mod tray;
 pub mod vl;
@@ -98,6 +99,8 @@ pub struct State {
     /// "Agents may start agents" (plan-21 section 6). Off: reads work, and
     /// starting, prompting, running and stopping are denied.
     agents_may_start: AtomicBool,
+    /// Launch settings, rate limits, state waits and kept worktrees.
+    orch: orch::Orch,
 }
 
 impl State {
@@ -116,7 +119,7 @@ impl State {
     }
 
     fn make(build: String, protocol: u32, exit: Box<dyn Fn() + Send + Sync>) -> Arc<State> {
-        Arc::new(State {
+        let state = Arc::new(State {
             registry: Arc::new(PtyRegistry::default()),
             conns: Mutex::new(HashMap::new()),
             desktops: Mutex::new(HashSet::new()),
@@ -130,29 +133,16 @@ impl State {
             // Installed, `vl.exe` sits next to `veal-daemon.exe` and `veal.exe`.
             tools: std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
             agents_may_start: AtomicBool::new(false),
-        })
+            orch: orch::Orch::default(),
+        });
+        state.start_ticks();
+        state
     }
 
     /// Record the pipe's name, for `VEAL_PIPE`. `run` does this; a test over
     /// an in-memory stream may too.
     pub fn set_pipe(&self, name: &str) {
         let _ = self.pipe.set(name.to_string());
-    }
-
-    /// What a new session called `key` is told about itself: who it is, its
-    /// token, and where to reach the daemon (plan-21 section 1).
-    fn identity(&self, key: &str) -> Vec<(String, String)> {
-        let token = self.orchestra.fresh(key);
-        let mut env = vec![("VEAL_SESSION".to_string(), key.to_string()), ("VEAL_TOKEN".to_string(), token)];
-        if let Some(pipe) = self.pipe.get() {
-            env.push(("VEAL_PIPE".to_string(), pipe.clone()));
-        }
-        env
-    }
-
-    /// A session left for good: its entry goes, and its children are orphans.
-    fn session_gone(&self, key: &str) {
-        self.orchestra.remove(key);
     }
 
     /// The "Agents may start agents" setting.
@@ -406,16 +396,20 @@ fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mute
                 let exit_key = key.clone();
                 let on_exit = move |_id: u32, code: Option<i32>| {
                     if let Some(state) = weak.upgrade() {
-                        state.orchestra.ended(&exit_key);
-                        state.broadcast(&DaemonMsg::Exit { key: exit_key, code });
+                        state.session_ended(&exit_key, code);
                     }
                 };
                 let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let resolved = proxy::resolve_setting(proxy_mode.as_deref(), proxy_port.as_deref());
                     let penv = proxy::proxy_env(&resolved, proxy_bypass.as_deref());
                     let path_front = state.tools.clone();
-                    let opts = SpawnOptions { cwd, cols, rows, shell, env_overlay: env, path_front };
-                    let make_env = || penv.into_iter().chain(state.identity(&key)).collect();
+                    // Kept for the agents this pane may start (plan-21 task 4).
+                    let launch = orch::Launch { cwd: cwd.clone(), cols, rows, proxy: penv.clone(), env: env.clone() };
+                    let opts = SpawnOptions { cwd, cols, rows, shell, env_overlay: env, path_front, args: None };
+                    let make_env = || {
+                        state.remember_launch(&key, launch);
+                        penv.into_iter().chain(state.identity_with(&key, |_| {})).collect()
+                    };
                     state.registry.open_with(&key, opts, make_env, ready, on_exit)
                 }))
                 .unwrap_or_else(|_| Err("spawn panicked".into()));
@@ -592,13 +586,46 @@ fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mute
             };
             answer(result);
         }
-        // The wire format is fixed; these come in plan-21 tasks 4-7.
-        ClientMsg::AgentStart { .. }
-        | ClientMsg::AgentPrompt { .. }
-        | ClientMsg::AgentWait { .. }
-        | ClientMsg::AgentList
-        | ClientMsg::AgentStop { .. } => answer(Ok(ReplyBody::Denied { reason: DenyReason::Disabled })),
+        ClientMsg::AgentStart { name, kind, cwd, worktree, args, split, permission_mode } => {
+            let state = Arc::clone(state);
+            let caller = caller.clone();
+            let done = done_for(tx, id);
+            let r = orch::StartReq { name, kind, cwd, worktree, args, split, permission_mode };
+            tokio::task::spawn_blocking(move || done(state.agent_start(&caller, r)));
+        }
+        ClientMsg::AgentPrompt { target, text, submit } => state.agent_prompt(caller, &target, text, submit, done_for(tx, id)),
+        ClientMsg::AgentWait { target, until, timeout_ms } => {
+            state.agent_wait(caller, &target, until, timeout_ms, done_for(tx, id))
+        }
+        ClientMsg::AgentList => answer(Ok(ReplyBody::AgentList { agents: state.agent_list(caller) })),
+        ClientMsg::AgentStop { target, keep_worktree } => answer(state.agent_stop(caller, &target, keep_worktree)),
+        ClientMsg::Settings { agents_may_start } => {
+            state.set_agents_may_start(agents_may_start);
+            answer(Ok(ReplyBody::Ok));
+        }
+        ClientMsg::Hook { state: said, mode } => answer(state.hook(caller, said, mode)),
+        ClientMsg::Worktrees => {
+            let state = Arc::clone(state);
+            let done = done_for(tx, id);
+            tokio::task::spawn_blocking(move || done(Ok(ReplyBody::Worktrees { worktrees: state.worktrees() })));
+        }
+        ClientMsg::WorktreeRemove { path, force } => {
+            let state = Arc::clone(state);
+            let caller = caller.clone();
+            let done = done_for(tx, id);
+            tokio::task::spawn_blocking(move || done(state.worktree_remove(&caller, &path, force)));
+        }
     }
+}
+
+/// A reply sent later, by a handler that waits or blocks.
+fn done_for(tx: &mpsc::UnboundedSender<Out>, id: u64) -> orch::Done {
+    let tx = tx.clone();
+    Box::new(move |result| {
+        if id != 0 {
+            let _ = tx.send(Out::Frame(reply(id, result)));
+        }
+    })
 }
 
 /// The most rows one `pane_read` returns: all the scrollback and a screen.
@@ -937,11 +964,12 @@ mod tests {
         ] {
             assert_eq!(agent.req(msg).await, DENIED_SCOPE);
         }
-        // Each orchestration message is in the wire format, and off for now.
+        // Reads work with the setting off; acting does not.
         let target = protocol::Target::try_from("helper".to_string()).unwrap();
         let disabled = Ok(ReplyBody::Denied { reason: DenyReason::Disabled });
-        assert_eq!(agent.req(ClientMsg::AgentList).await, disabled);
+        assert_eq!(agent.req(ClientMsg::AgentList).await, Ok(ReplyBody::AgentList { agents: vec![] }));
         assert_eq!(agent.req(ClientMsg::AgentStop { target, keep_worktree: false }).await, disabled);
+        assert_eq!(agent.req(ClientMsg::Settings { agents_may_start: true }).await, DENIED_SCOPE, "the user's to set");
         assert_eq!(state.registry.live_count(), 1);
 
         // The session ends: its token goes with it, for a new connection.
@@ -1215,5 +1243,420 @@ mod tests {
         let state = test_state();
         let (_p, _) = hello_as(&state, PROTOCOL + 1, "desktop").await;
         assert_eq!(state.desktops(), 0);
+    }
+
+    use std::path::Path;
+    use veal_core::worktree;
+
+    // Orchestration (plan-21 tasks 4 to 7 and 9), with a fake agent: a batch
+    // file named like a real one, on the PATH of the lead pane, so the child
+    // inherits it. It prints its arguments, then echoes each line it reads.
+
+    #[cfg(windows)]
+    struct Fake {
+        dir: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(windows)]
+    fn fake(tag: &str) -> Fake {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("veal-fake-{tag}-{}-{n}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "@echo off\r\necho FAKE-AGENT [%*]\r\n:loop\r\nset \"line=\"\r\nset /p \"line=fake> \"\r\nif \"%line%\"==\"quit\" exit /b 7\r\necho got [%line%]\r\ngoto loop\r\n";
+        for kind in ["claude", "codex"] {
+            std::fs::write(bin.join(format!("{kind}.cmd")), script).unwrap();
+        }
+        Fake { dir }
+    }
+
+    /// The lead pane: a plain shell, with the fake agents on its PATH.
+    #[cfg(windows)]
+    fn lead_spawn(key: &str, f: &Fake, cwd: &Path) -> ClientMsg {
+        let path = format!("{};{}", f.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+        match spawn_msg(key) {
+            ClientMsg::Spawn { cols, rows, shell, proxy_mode, responder, controller, .. } => ClientMsg::Spawn {
+                key: key.into(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                cols,
+                rows,
+                shell,
+                proxy_mode,
+                proxy_port: None,
+                proxy_bypass: None,
+                env: Some(vec![("PATH".into(), path)]),
+                responder,
+                controller,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn start(name: &str, kind: &str) -> ClientMsg {
+        ClientMsg::AgentStart {
+            name: protocol::Name::try_from(name.to_string()).unwrap(),
+            kind: kind.into(),
+            cwd: None,
+            worktree: None,
+            args: None,
+            split: None,
+            permission_mode: None,
+        }
+    }
+
+    fn started(r: Result<ReplyBody, String>) -> (String, protocol::Level, Vec<String>, Option<String>) {
+        match r {
+            Ok(ReplyBody::AgentStarted { key, mode, flags, worktree }) => (key, mode, flags, worktree),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn prompt(t: &str, text: &str, submit: bool) -> ClientMsg {
+        ClientMsg::AgentPrompt { target: target(t), text: text.into(), submit }
+    }
+
+    /// Poll a pane's text until it holds `needle`.
+    async fn screen_until(p: &mut Peer, t: &str, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let msg = ClientMsg::PaneRead { target: target(t), lines: Some(200), source: ReadSource::Recent };
+            if let Ok(ReplyBody::Text { text }) = p.req(msg).await {
+                if text.contains(needle) {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "no {needle:?} in:\n{text}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn until_state(state: &Arc<State>, key: &str, want: AgentStateKindT) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.orchestra.get(key).map(|e| e.state) != Some(want) {
+            assert!(Instant::now() < deadline, "{key} never {want:?}: {:?}", state.orchestra.get(key).map(|e| e.state));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    type AgentStateKindT = protocol::AgentStateKind;
+
+    /// A user, a lead shell with the fake agents, and the lead's agent connection.
+    #[cfg(windows)]
+    async fn lead(state: &Arc<State>, f: &Fake, cwd: &Path) -> (Peer, Peer) {
+        state.set_worktree_base(f.dir.join("worktrees"));
+        let (mut user, _) = hello(state, PROTOCOL).await;
+        let (s1, _) = opened(user.req(lead_spawn(K1, f, cwd)).await);
+        ready_shell(&mut user, s1).await;
+        let token = state.orchestra.get(K1).unwrap().token.unwrap();
+        let (agent, r) = hello_agent(state, Some(&token)).await;
+        assert!(matches!(r, Ok(ReplyBody::Hello { .. })), "{r:?}");
+        (user, agent)
+    }
+
+    #[cfg(windows)]
+    async fn as_agent(state: &Arc<State>, key: &str) -> Peer {
+        let token = state.orchestra.get(key).unwrap().token.unwrap();
+        let (p, r) = hello_agent(state, Some(&token)).await;
+        assert!(matches!(r, Ok(ReplyBody::Hello { .. })), "{r:?}");
+        p
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_starts_prompts_and_stops_a_child() {
+        let state = test_state();
+        let f = fake("start");
+        let (mut user, mut agent) = lead(&state, &f, &f.dir).await;
+        assert_eq!(agent.req(start("helper", "claude")).await, denied(DenyReason::Disabled), "off by default");
+        state.set_agents_may_start(true);
+        assert!(agent.req(start("helper", "nope")).await.unwrap_err().contains("unknown kind"));
+
+        let (key, mode, flags, worktree) = started(agent.req(start("helper", "claude")).await);
+        assert!(protocol::is_uuid(&key));
+        assert_eq!((mode, flags, worktree), (protocol::Level::Default, vec![], None), "a plain shell passes on default");
+        let e = state.orchestra.get(&key).unwrap();
+        assert_eq!((e.parent.as_deref(), e.depth, e.kind.as_deref()), (Some(K1), 1, Some("claude")));
+        // The window hears of it: the row first, then the session.
+        let mut saw_row = false;
+        loop {
+            let json = match user.frame().await {
+                Some(Frame::Control(json)) => json,
+                Some(_) => continue,
+                None => panic!("no session_added"),
+            };
+            match protocol::parse::<DaemonMsg>(&json).unwrap() {
+                DaemonMsg::AgentState { info, .. } if info.key == key => {
+                    assert_eq!(info.parent.as_deref(), Some(K1));
+                    saw_row = true;
+                }
+                DaemonMsg::SessionAdded { key: k } if k == key => break,
+                _ => {}
+            }
+        }
+        assert!(saw_row, "agent_state before session_added");
+
+        screen_until(&mut agent, "helper", "fake>").await;
+        assert!(agent.req(start("helper", "codex")).await.unwrap_err().contains("taken"), "names are unique per parent");
+
+        // Typed, then submitted by a CR of its own.
+        assert_eq!(agent.req(prompt("helper", "hello there", true)).await, Ok(ReplyBody::Ok));
+        screen_until(&mut agent, "helper", "got [hello there]").await;
+        assert_eq!(state.orchestra.get(&key).unwrap().state, protocol::AgentStateKind::Working, "assumed until the screen says");
+        // Not submitted: no echo until a later CR.
+        assert_eq!(agent.req(prompt("helper", "draft", false)).await, Ok(ReplyBody::Ok));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let text = screen_until(&mut agent, "helper", "draft").await;
+        assert!(!text.contains("got [draft]"), "{text}");
+
+        // The list: the lead sees its child, the user sees every agent.
+        match agent.req(ClientMsg::AgentList).await {
+            Ok(ReplyBody::AgentList { agents }) => {
+                assert_eq!(agents.len(), 1);
+                assert_eq!(agents[0].name.as_ref().map(|n| n.as_str()), Some("helper"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(user.req(ClientMsg::AgentList).await, Ok(ReplyBody::AgentList { agents }) if agents.len() == 1));
+
+        // A child may not start agents, nor touch its parent.
+        let mut child = as_agent(&state, &key).await;
+        assert_eq!(child.req(start("grandchild", "claude")).await, denied(DenyReason::Depth));
+        assert_eq!(child.req(prompt(K1, "x", true)).await, denied(DenyReason::Scope));
+        assert_eq!(child.req(ClientMsg::AgentStop { target: target(K1), keep_worktree: false }).await, denied(DenyReason::Scope));
+        assert_eq!(agent.req(prompt(K1, "x", true)).await, denied(DenyReason::Scope), "nor an agent itself");
+
+        assert_eq!(agent.req(ClientMsg::AgentStop { target: target("helper"), keep_worktree: false }).await, Ok(ReplyBody::Ok));
+        assert!(state.registry.id_for(&key).is_none());
+        assert!(state.orchestra.get(&key).is_none());
+        assert_eq!(agent.req(ClientMsg::AgentStop { target: target("helper"), keep_worktree: false }).await, denied(DenyReason::NotFound));
+        state.registry.kill_all();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn orphans_answer_only_to_the_user() {
+        let state = test_state();
+        let f = fake("orphan");
+        let (mut user, mut agent) = lead(&state, &f, &f.dir).await;
+        state.set_agents_may_start(true);
+        let (a, ..) = started(agent.req(start("one", "claude")).await);
+        let (b, ..) = started(agent.req(start("two", "codex")).await);
+        let mut two = as_agent(&state, &b).await;
+        assert_eq!(two.req(prompt(&a, "x", true)).await, denied(DenyReason::Scope), "not a sibling's");
+        user.req(ClientMsg::Kill { key: K1.into() }).await.unwrap();
+        let e = state.orchestra.get(&a).unwrap();
+        assert_eq!((e.parent, e.parent_ended.as_deref()), (None, Some(K1)));
+        assert_eq!(two.req(prompt(&a, "x", true)).await, denied(DenyReason::Scope));
+        screen_until(&mut user, &a, "fake>").await;
+        assert_eq!(user.req(prompt(&a, "from the user", true)).await, Ok(ReplyBody::Ok));
+        screen_until(&mut user, &a, "got [from the user]").await;
+        state.registry.kill_all();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cap_and_the_rate_are_denials() {
+        let state = test_state();
+        let f = fake("cap");
+        let (mut user, mut agent) = lead(&state, &f, &f.dir).await;
+        state.set_agents_may_start(true);
+        for k in ["c2", "c3", "c4", "c5"] {
+            opened(user.req(spawn_msg(k)).await);
+        }
+        started(agent.req(start("last", "claude")).await);
+        assert_eq!(agent.req(start("over", "claude")).await, denied(DenyReason::Cap));
+        state.registry.kill_all();
+        // Starts count against the rate even when they fail later.
+        let state = test_state();
+        let (_user, mut agent) = lead(&state, &f, &f.dir).await;
+        state.set_agents_may_start(true);
+        for i in 0..orch::STARTS_PER_MIN {
+            let msg = ClientMsg::AgentStart {
+                name: protocol::Name::try_from(format!("r{i}")).unwrap(),
+                kind: "claude".into(),
+                cwd: Some(r"Z:\no\such\folder".into()),
+                worktree: None,
+                args: None,
+                split: None,
+                permission_mode: None,
+            };
+            let r = agent.req(msg).await;
+            assert!(r.is_err(), "{r:?}");
+        }
+        assert_eq!(agent.req(start("r9", "claude")).await, denied(DenyReason::Rate));
+        state.registry.kill_all();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_level_passes_on_and_only_tightens() {
+        let state = test_state();
+        let f = fake("level");
+        let (_user, mut agent) = lead(&state, &f, &f.dir).await;
+        state.set_agents_may_start(true);
+        // A plain shell may ask for any level; the flags reach the agent.
+        let msg = |name: &str, kind: &str, level: Option<protocol::Level>| match start(name, kind) {
+            ClientMsg::AgentStart { name, kind, .. } => ClientMsg::AgentStart {
+                name,
+                kind,
+                cwd: None,
+                worktree: None,
+                args: Some(vec!["--extra".into()]),
+                split: Some(protocol::Split::Down),
+                permission_mode: level,
+            },
+            _ => unreachable!(),
+        };
+        let (_, mode, flags, _) = started(agent.req(msg("free", "claude", Some(protocol::Level::Bypass))).await);
+        assert_eq!((mode, flags.clone()), (protocol::Level::Bypass, vec!["--dangerously-skip-permissions".to_string()]));
+        screen_until(&mut agent, "free", "FAKE-AGENT [--dangerously-skip-permissions --extra]").await;
+        // A hook says the lead is in plan mode now: a looser child is refused.
+        assert_eq!(agent.req(ClientMsg::Hook { state: None, mode: Some(protocol::Level::Plan) }).await, Ok(ReplyBody::Ok));
+        assert_eq!(agent.req(msg("loose", "claude", Some(protocol::Level::AcceptEdits))).await, denied(DenyReason::Scope));
+        let (_, mode, flags, _) = started(agent.req(msg("same", "claude", None)).await);
+        assert_eq!((mode, flags), (protocol::Level::Plan, vec!["--permission-mode".to_string(), "plan".into()]));
+        let (_, mode, _, _) = started(agent.req(msg("strict", "claude", Some(protocol::Level::Default))).await);
+        assert_eq!(mode, protocol::Level::Default);
+        // Arguments cmd would read as syntax are refused.
+        let bad = ClientMsg::AgentStart {
+            name: protocol::Name::try_from("bad".to_string()).unwrap(),
+            kind: "claude".into(),
+            cwd: None,
+            worktree: None,
+            args: Some(vec!["a&calc".into()]),
+            split: None,
+            permission_mode: None,
+        };
+        assert!(agent.req(bad).await.unwrap_err().contains("cmd syntax"));
+        state.registry.kill_all();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits_hooks_and_exit() {
+        let state = test_state();
+        let f = fake("wait");
+        let (_user, mut agent) = lead(&state, &f, &f.dir).await;
+        state.set_agents_may_start(true);
+        let (key, ..) = started(agent.req(start("helper", "claude")).await);
+        screen_until(&mut agent, "helper", "fake>").await;
+        let wait = |until: Vec<protocol::AgentStateKind>, ms| ClientMsg::AgentWait { target: target("helper"), until, timeout_ms: ms };
+        use protocol::AgentStateKind::*;
+        // The fake's screen matches no claude rule: still starting.
+        assert_eq!(agent.req(wait(vec![Idle], 300)).await, Ok(ReplyBody::Timeout { state: Some(Starting), quiet: false }));
+        // A hook in the child's own pane settles it.
+        let id = agent.send(wait(vec![Idle, Blocked], 10_000)).await;
+        let mut child = as_agent(&state, &key).await;
+        assert_eq!(child.req(ClientMsg::Hook { state: Some(Blocked), mode: None }).await, Ok(ReplyBody::Ok));
+        assert_eq!(agent.reply(id).await, Ok(ReplyBody::AgentState { state: Blocked, quiet: false }));
+        assert_eq!(agent.req(wait(vec![Blocked], 10)).await, Ok(ReplyBody::AgentState { state: Blocked, quiet: false }), "met now");
+        assert!(child.req(ClientMsg::Hook { state: Some(Exited), mode: None }).await.is_err(), "a hook cannot say exited");
+        // A prompt clears the hook's word: the agent is working on something new.
+        assert_eq!(agent.req(prompt("helper", "go", true)).await, Ok(ReplyBody::Ok));
+        until_state(&state, &key, Working).await;
+        assert!(state.orchestra.get(&key).unwrap().hook.is_none());
+        // The agent exits: a wait for idle ends there.
+        let id = agent.send(wait(vec![Idle], 10_000)).await;
+        assert_eq!(agent.req(prompt("helper", "quit", true)).await, Ok(ReplyBody::Ok));
+        assert_eq!(agent.reply(id).await, Ok(ReplyBody::AgentState { state: Exited, quiet: false }));
+        assert_eq!(agent.req(wait(vec![Idle], 10)).await, Ok(ReplyBody::AgentState { state: Exited, quiet: false }));
+        // The user role has no pane to hook.
+        let (mut user2, _) = hello(&state, PROTOCOL).await;
+        assert_eq!(user2.req(ClientMsg::Hook { state: Some(Idle), mode: None }).await, denied(DenyReason::Scope));
+        state.registry.kill_all();
+    }
+
+    #[cfg(windows)]
+    fn git_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("proj");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        repo
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_s_worktree_is_made_and_tidied() {
+        let state = test_state();
+        let f = fake("wt");
+        let repo = git_repo(&f.dir);
+        let (mut user, mut agent) = lead(&state, &f, &repo).await;
+        state.set_agents_may_start(true);
+        let with_wt = |name: &str, branch: &str, cwd: &Path| ClientMsg::AgentStart {
+            name: protocol::Name::try_from(name.to_string()).unwrap(),
+            kind: "claude".into(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            worktree: Some(branch.into()),
+            args: None,
+            split: None,
+            permission_mode: None,
+        };
+        let outside = f.dir.join("bin");
+        assert_eq!(agent.req(with_wt("x", "b", &outside)).await, denied(DenyReason::NoRepo));
+
+        // Clean when stopped: gone, branch and all.
+        let (_, _, _, wt) = started(agent.req(with_wt("clean", "try-clean", &repo)).await);
+        let wt = PathBuf::from(wt.unwrap());
+        assert!(wt.starts_with(f.dir.join("worktrees")) && wt.join("a.txt").is_file());
+        screen_until(&mut agent, "clean", "fake>").await;
+        agent.req(ClientMsg::AgentStop { target: target("clean"), keep_worktree: false }).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while wt.exists() {
+            assert!(Instant::now() < deadline, "worktree still there");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Dirty when stopped: kept, listed, and removed only with force.
+        let (_, _, _, wt) = started(agent.req(with_wt("dirty", "try-dirty", &repo)).await);
+        let wt = PathBuf::from(wt.unwrap());
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        match user.req(ClientMsg::Worktrees).await {
+            Ok(ReplyBody::Worktrees { worktrees }) => {
+                assert_eq!(worktrees.len(), 1);
+                assert!(worktrees[0].key.is_some(), "in use");
+                assert_eq!(worktrees[0].dirty, vec!["new.txt".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let path = wt.to_string_lossy().into_owned();
+        assert!(user.req(ClientMsg::WorktreeRemove { path: path.clone(), force: true }).await.unwrap_err().contains("using it"));
+        screen_until(&mut agent, "dirty", "fake>").await;
+        agent.req(ClientMsg::AgentStop { target: target("dirty"), keep_worktree: false }).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(ReplyBody::Worktrees { worktrees }) = user.req(ClientMsg::Worktrees).await {
+                if worktrees.first().is_some_and(|w| w.key.is_none()) {
+                    assert_eq!(worktrees[0].agent, "dirty");
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "never kept");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(wt.join("new.txt").is_file(), "nothing lost");
+        let kept = worktree::load_kept(&f.dir.join("worktrees"));
+        assert_eq!(kept.len(), 1, "survives a restart");
+        assert!(user.req(ClientMsg::WorktreeRemove { path: path.clone(), force: false }).await.unwrap_err().contains("--force"));
+        assert_eq!(agent.req(ClientMsg::WorktreeRemove { path: path.clone(), force: true }).await, Ok(ReplyBody::Ok));
+        assert!(!wt.exists());
+        assert!(matches!(user.req(ClientMsg::Worktrees).await, Ok(ReplyBody::Worktrees { worktrees }) if worktrees.is_empty()));
+        state.registry.kill_all();
     }
 }

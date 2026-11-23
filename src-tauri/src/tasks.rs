@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(
             read(tmp.path()),
             "{\n  \"version\": 1,\n  \"tasks\": [\n    \
-             { \"id\": \"t1\", \"title\": \"x\", \"status\": \"doing\", \"created\": \"2026-09-01\", \"a\": [1,2], \"notes\": \"from the shell\" }\n  ],\n  \
+             { \"id\": \"t1\", \"title\": \"x\", \"status\": \"doing\", \"created\": \"2026-09-01\", \"notes\": \"from the shell\", \"a\": [1,2] }\n  ],\n  \
              \"owner\": \"triyan\"\n}\n"
         );
     }

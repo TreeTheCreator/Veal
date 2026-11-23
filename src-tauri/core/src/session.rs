@@ -505,6 +505,10 @@ struct Inner {
     owed: Vec<u8>,
     /// `pane_wait_output` (plan-21 task 3).
     waiters: Waiters,
+    /// Output bursts so far, and when the last came: the agent state machine
+    /// classifies only after new output, and times the quiet fallback.
+    fed: u64,
+    fed_at: Option<std::time::Instant>,
 }
 
 pub struct Attached {
@@ -552,6 +556,8 @@ impl Session {
                 closed: false,
                 owed: Vec::new(),
                 waiters: Waiters::default(),
+                fed: 0,
+                fed_at: None,
             }),
         }
     }
@@ -570,6 +576,8 @@ impl Session {
         }
         let replies = guarded(&mut inner.screen, |s| s.advance(bytes)).unwrap_or_default();
         inner.waiters.feed(bytes);
+        inner.fed += 1;
+        inner.fed_at = Some(std::time::Instant::now());
         let mut wake = Vec::new();
         let mut answered = false;
         for client in inner.clients.all.values_mut() {
@@ -773,7 +781,7 @@ impl Session {
     /// What the screen shows, as plain text (plan-21 `pane_read`). `None` if
     /// the emulator is gone.
     pub fn text(&self, source: ReadSource, lines: usize) -> Option<String> {
-        self.lock().screen.as_ref().map(|s| plain_text(s.term.grid(), source, lines))
+        self.lock().screen.as_ref().map(|s| plain_text(s.term.grid(), source, lines, true))
     }
 
     /// Wait for `re` in output that arrives from now on. The receiver gets the
@@ -785,6 +793,28 @@ impl Session {
             inner.waiters.close();
         }
         (id, rx)
+    }
+
+    /// How many output bursts have arrived, and when the last one did.
+    pub fn activity(&self) -> (u64, Option<std::time::Instant>) {
+        let inner = self.lock();
+        (inner.fed, inner.fed_at)
+    }
+
+    /// The visible rows as drawn, one line each, soft wraps not joined: what
+    /// the screen rules read (plan-21 task 6). A TUI's full-width rule is
+    /// drawn with an auto-wrap, and joining it would hide the next row's start.
+    pub fn screen_rows(&self) -> Option<String> {
+        let inner = self.lock();
+        let s = inner.screen.as_ref()?;
+        let g = s.term.grid();
+        Some(plain_text(g, ReadSource::Screen, g.screen_lines(), false))
+    }
+
+    /// Whether the child turned on bracketed paste (mode 2004), so a prompt
+    /// can be pasted whole rather than typed (plan-21 section 2).
+    pub fn bracketed_paste(&self) -> bool {
+        self.lock().screen.as_ref().is_some_and(|s| s.term.mode().contains(TermMode::BRACKETED_PASTE))
     }
 
     pub fn cancel_wait(&self, id: u64) {
@@ -807,7 +837,7 @@ impl Session {
 /// `lines` of them), `recent` the last `lines` rows of scrollback and screen.
 /// A soft-wrapped row joins the next, trailing spaces go, and so do blank
 /// rows at the end.
-fn plain_text(g: &Grid<Cell>, source: ReadSource, lines: usize) -> String {
+fn plain_text(g: &Grid<Cell>, source: ReadSource, lines: usize, join: bool) -> String {
     let rows = g.screen_lines() as i32;
     let lines = lines.min(i32::MAX as usize) as i32;
     let floor = match source {
@@ -830,7 +860,7 @@ fn plain_text(g: &Grid<Cell>, source: ReadSource, lines: usize) -> String {
                 line.extend(zw);
             }
         }
-        if cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+        if join && cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
             continue;
         }
         out.push_str(line.trim_end());
