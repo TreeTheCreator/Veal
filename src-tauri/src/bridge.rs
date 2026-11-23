@@ -248,7 +248,11 @@ impl Sink for BridgeSink {
                 }
             }
             // Plan-20's phone uses these; this window learns of sessions at boot.
-            DaemonMsg::SessionAdded { .. } | DaemonMsg::SessionRemoved { .. } | DaemonMsg::Reply { .. } => {}
+            // `agent_state` drives badges and placement in plan-21 task 8.
+            DaemonMsg::SessionAdded { .. }
+            | DaemonMsg::SessionRemoved { .. }
+            | DaemonMsg::AgentState { .. }
+            | DaemonMsg::Reply { .. } => {}
         }
     }
 

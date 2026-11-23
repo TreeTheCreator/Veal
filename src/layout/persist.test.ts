@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushLayout, parseLayout, SAVE_DEBOUNCE_MS, serializeLayout, startLayoutPersistence } from "./persist";
 import { useLayout } from "./store";
-import { insert, type LayoutNode, type PaneNode } from "./tree";
+import { insert, PANE_CAP, type LayoutNode, type PaneNode } from "./tree";
 
 const settingsSet = vi.fn(async (_key: string, _value: string) => {});
 vi.mock("../db", () => ({ db: { settingsSet: (k: string, v: string) => settingsSet(k, v) } }));
@@ -103,13 +103,16 @@ describe("parseLayout", () => {
   });
 
   it("rejects a tree over the cap or with duplicate ids", () => {
-    const five: LayoutNode = {
+    const ids = Array.from({ length: PANE_CAP + 1 }, (_, i) => i + 1);
+    const over: LayoutNode = {
       type: "split",
       dir: "row",
-      weights: [1, 1, 1, 1, 1],
-      children: [1, 2, 3, 4, 5].map((i) => pane(i)),
+      weights: ids.map(() => 1),
+      children: ids.map((i) => pane(i)),
     };
-    expect(parseLayout(JSON.stringify({ tree: five }))).toBeNull();
+    expect(parseLayout(JSON.stringify({ tree: over }))).toBeNull();
+    const atCap: LayoutNode = { ...over, weights: over.weights.slice(1), children: over.children.slice(1) };
+    expect(parseLayout(JSON.stringify({ tree: atCap }))).not.toBeNull();
     const dup: LayoutNode = { type: "split", dir: "row", weights: [1, 1], children: [pane(1), pane(1)] };
     expect(parseLayout(JSON.stringify({ tree: dup }))).toBeNull();
   });

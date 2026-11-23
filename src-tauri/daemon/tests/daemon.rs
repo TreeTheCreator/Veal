@@ -196,14 +196,14 @@ async fn spawn_is_idempotent_across_connections() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fifth_session_is_refused() {
+async fn a_seventh_session_is_refused() {
     let name = unique("cap");
     let _cleanup = Cleanup(name.clone());
     let (c, _) = start(&name).await;
-    for k in ["1", "2", "3", "4"] {
+    for k in ["1", "2", "3", "4", "5", "6"] {
         opened(c.request(spawn_msg(k)).await);
     }
-    let err = c.request(spawn_msg("5")).await.unwrap_err();
+    let err = c.request(spawn_msg("7")).await.unwrap_err();
     assert!(err.contains("already running"), "{err}");
     c.shutdown(Duration::from_secs(3)).await;
 }
@@ -268,7 +268,7 @@ async fn a_stalled_client_does_not_slow_the_others() {
     // A raw connection: hello, attach, and then never read a byte.
     let mut stalled = ClientOptions::new().open(&name).unwrap();
     for (id, msg) in [
-        (1, ClientMsg::Hello { protocol: PROTOCOL, build: "x".into(), role: "stalled".into() }),
+        (1, ClientMsg::Hello { protocol: PROTOCOL, build: "x".into(), role: "user".into(), token: None }),
         (2, attach_msg("flood")),
     ] {
         stalled.write_all(&Frame::control(&Request { id, msg }).encode()).await.unwrap();
@@ -368,7 +368,7 @@ async fn a_daemon_of_another_version_is_reported_then_replaced() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let mut raw = raw.expect("old daemon listening");
-    let hello = ClientMsg::Hello { protocol: 99, build: "old".into(), role: "desktop".into() };
+    let hello = ClientMsg::Hello { protocol: 99, build: "old".into(), role: "desktop".into(), token: None };
     raw.write_all(&Frame::control(&Request { id: 1, msg: hello }).encode()).await.unwrap();
     raw.write_all(&Frame::control(&Request { id: 2, msg: spawn_msg("old") }).encode()).await.unwrap();
     let mut buf = vec![0u8; 64 * 1024];
@@ -451,3 +451,48 @@ async fn two_racing_starts_share_one_daemon() {
 #[test]
 #[ignore]
 fn another_users_pipe_is_refused() {}
+
+/// `vl` typed into a real pane (plan-21 task 3): found on PATH with no
+/// install, scoped to its own pane, and its exit codes are what an agent's
+/// script would test. Each check prints a number that only its own exit code
+/// can produce, and that is never in the typed line.
+#[tokio::test(flavor = "multi_thread")]
+async fn vl_in_a_pane() {
+    let name = unique("vl");
+    let _cleanup = Cleanup(name.clone());
+    let (c, screen) = start(&name).await;
+    let (k1, k2) = ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    let (s, _) = opened(c.request(spawn_msg(k1)).await);
+    ready(&c, &screen, s).await;
+    opened(c.request(spawn_msg(k2)).await);
+    let run = |line: String| c.input(s, format!("{line}\r\n").into_bytes());
+
+    run("vl pane read . --lines 3 && set /a 700+77".into());
+    screen.wait_for(s, "777", 15).await;
+    run(format!("vl pane read {k2} & if errorlevel 3 if not errorlevel 4 set /a 330+3"));
+    screen.wait_for(s, "333", 15).await;
+    run("vl pane read helper & if errorlevel 4 set /a 440+4".into());
+    screen.wait_for(s, "444", 15).await;
+    run("vl pane wait-output . zzz-never --timeout 200 & if errorlevel 2 if not errorlevel 3 set /a 220+2".into());
+    screen.wait_for(s, "222", 15).await;
+    run("vl pane run . dir & if errorlevel 3 if not errorlevel 4 set /a 110+1".into());
+    screen.wait_for(s, "111", 15).await;
+    assert!(screen.text(s).contains("Agents may start agents"), "a denial says why");
+    c.shutdown(Duration::from_secs(3)).await;
+}
+
+#[test]
+fn vl_outside_veal_says_so() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vl"))
+        .args(["pane", "read", "helper"])
+        .env_remove("VEAL_PIPE")
+        .env_remove("VEAL_TOKEN")
+        .env_remove("VEAL_SESSION")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only works inside a Veal pane"));
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_vl")).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("vl pane read"));
+}

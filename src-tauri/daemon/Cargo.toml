@@ -13,6 +13,12 @@ path = "src/lib.rs"
 name = "veal-daemon"
 path = "src/main.rs"
 
+# Agents run this from a pane (plan-21 section 4). Console subsystem, so its
+# output reaches the pane; installed next to veal.exe.
+[[bin]]
+name = "vl"
+path = "src/bin/vl.rs"
+
 [dependencies]
 veal-core = { path = "../core" }
 serde_json = "1"

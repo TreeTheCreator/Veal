@@ -8,8 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped whenever a message changes shape.
-pub const PROTOCOL: u32 = 1;
+/// Bumped whenever a message changes shape. 2 adds the orchestration
+/// messages and `hello`'s token (plan-21 task 1).
+pub const PROTOCOL: u32 = 2;
 
 /// A length past this is an error before anything is allocated. A snapshot
 /// of 5000 lines is about 330 KB, and a queue is capped at 1 MB.
@@ -167,7 +168,14 @@ pub struct Request {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
     /// First message on a connection. `build` identifies the binary in debug.
-    Hello { protocol: u32, build: String, role: String },
+    /// `role` is read by `Role::of`; an `agent` sends its pane's `token`.
+    Hello {
+        protocol: u32,
+        build: String,
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
     List,
     /// Attach to `key`, or start it and attach (plan-19 D7).
     Spawn {
@@ -196,6 +204,233 @@ pub enum ClientMsg {
     /// For OSC 10/11 answers while no responder is attached.
     Theme { fg: (u8, u8, u8), bg: (u8, u8, u8) },
     Shutdown,
+    // Orchestration (plan-21 section 2). An agent acts only on its own
+    // children; the user role on any session.
+    /// Start an agent in a new session split next to the caller's.
+    AgentStart {
+        name: Name,
+        /// One of `agents::AGENTS`.
+        kind: String,
+        cwd: Option<String>,
+        /// A branch: the child gets its own git worktree (plan-21 section 9).
+        worktree: Option<String>,
+        args: Option<Vec<String>>,
+        split: Option<Split>,
+        /// Only as strict as the caller's own level, or stricter.
+        permission_mode: Option<Level>,
+    },
+    /// Type `text` into an agent; `submit` sends a CR after it on its own.
+    AgentPrompt { target: Target, text: String, submit: bool },
+    /// Reply once the state is in `until`, or `Timeout` with the last state.
+    AgentWait { target: Target, until: Vec<AgentStateKind>, timeout_ms: u64 },
+    /// Plain text from the screen grid: no escapes, soft wraps joined.
+    PaneRead { target: Target, lines: Option<u32>, source: ReadSource },
+    /// The first match in output that arrives after this request.
+    PaneWaitOutput { target: Target, regex: String, timeout_ms: u64 },
+    /// `command` and a CR, into a session running a plain shell.
+    PaneRun { target: Target, command: String },
+    AgentList,
+    AgentStop {
+        target: Target,
+        #[serde(default)]
+        keep_worktree: bool,
+    },
+}
+
+impl ClientMsg {
+    /// The orchestration messages (plan-21 section 2), the only ones besides
+    /// `list` an agent may send.
+    pub fn is_orchestration(&self) -> bool {
+        matches!(
+            self,
+            ClientMsg::AgentStart { .. }
+                | ClientMsg::AgentPrompt { .. }
+                | ClientMsg::AgentWait { .. }
+                | ClientMsg::PaneRead { .. }
+                | ClientMsg::PaneWaitOutput { .. }
+                | ClientMsg::PaneRun { .. }
+                | ClientMsg::AgentList
+                | ClientMsg::AgentStop { .. }
+        )
+    }
+}
+
+/// What a connection may do, from its `hello` (plan-21 section 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The window (`desktop`) or a paired remote (`user`): every message.
+    User,
+    /// A process in a pane, by its token: `list` and orchestration, scoped
+    /// to its own children.
+    Agent,
+    /// Anything else: `list` only.
+    Viewer,
+}
+
+impl Role {
+    pub fn of(role: &str) -> Role {
+        match role {
+            "desktop" | "user" => Role::User,
+            "agent" => Role::Agent,
+            _ => Role::Viewer,
+        }
+    }
+}
+
+/// A child agent's name: `[a-z][a-z0-9_-]{0,31}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Name(String);
+
+impl Name {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Name {
+    type Error = String;
+    fn try_from(s: String) -> Result<Name, String> {
+        let b = s.as_bytes();
+        let ok = (1..=32).contains(&b.len())
+            && b[0].is_ascii_lowercase()
+            && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-');
+        if ok {
+            Ok(Name(s))
+        } else {
+            Err(format!("bad name {s:?}: a lowercase letter, then up to 31 of a-z 0-9 _ -"))
+        }
+    }
+}
+
+impl From<Name> for String {
+    fn from(n: Name) -> String {
+        n.0
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Which session a request means: one of the caller's children by name, or
+/// any session by its key (a UUID). Parsed and checked only here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Target {
+    Name(Name),
+    Key(String),
+}
+
+/// `8-4-4-4-12` hex digits, as `crypto.randomUUID()` makes them.
+pub fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+impl TryFrom<String> for Target {
+    type Error = String;
+    fn try_from(s: String) -> Result<Target, String> {
+        if is_uuid(&s) {
+            return Ok(Target::Key(s.to_ascii_lowercase()));
+        }
+        Name::try_from(s).map(Target::Name).map_err(|e| format!("{e}, or a session key"))
+    }
+}
+
+impl From<Target> for String {
+    fn from(t: Target) -> String {
+        match t {
+            Target::Name(n) => n.0,
+            Target::Key(k) => k,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Split {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadSource {
+    /// The visible rows.
+    Screen,
+    /// The last lines of scrollback and the screen.
+    Recent,
+}
+
+/// A permission level, loosest first, so a stricter one compares greater
+/// (plan-21 section 8). `default` is the strictest: it asks before every
+/// edit and command, and a kind with no plan flag falls back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Level {
+    Bypass,
+    AcceptEdits,
+    Plan,
+    Default,
+}
+
+/// What an orchestrated agent is doing (plan-21 section 3). A kind with no
+/// screen table reports `unknown`, with `quiet` once it has gone silent;
+/// `unknown` never satisfies a wait for `idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStateKind {
+    Starting,
+    Working,
+    /// Waiting for the user or a permission.
+    Blocked,
+    /// Prompt shown, ready for input.
+    Idle,
+    Exited,
+    Unknown,
+}
+
+/// Why the daemon would not do something. `vl` maps these to exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DenyReason {
+    /// At `MAX_SESSIONS`.
+    Cap,
+    /// A started agent may not start another.
+    Depth,
+    /// "Agents may start agents" is off.
+    Disabled,
+    /// Over the per-caller rate.
+    Rate,
+    /// Not the caller's child, an unknown token, or not allowed for the role.
+    Scope,
+    /// `worktree` asked for outside a git repo.
+    NoRepo,
+    NotFound,
+}
+
+/// One row of `agent_list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub key: String,
+    pub name: Option<Name>,
+    pub kind: Option<String>,
+    pub state: AgentStateKind,
+    #[serde(default)]
+    pub quiet: bool,
+    pub mode: Level,
+    /// The parent's key while it runs.
+    pub parent: Option<String>,
+    /// The parent's name once it has ended.
+    pub parent_ended: Option<String>,
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +441,17 @@ pub enum ReplyBody {
     /// `session` is the number output frames carry for this key.
     Opened { session: u32, client: u32, exited: bool, code: Option<i32>, agent: Option<String> },
     Ok,
+    /// Refused, for a reason the caller can act on (plan-21 task 1).
+    Denied { reason: DenyReason },
+    /// `agent_start`: the new session, and the level and flags it got.
+    AgentStarted { key: String, mode: Level, flags: Vec<String>, worktree: Option<String> },
+    AgentList { agents: Vec<AgentInfo> },
+    /// `agent_wait` met, with the state that met it.
+    AgentState { state: AgentStateKind, quiet: bool },
+    /// `pane_read`, or the text `pane_wait_output` matched.
+    Text { text: String },
+    /// A wait ran out. `state` is the last one seen, for `agent_wait`.
+    Timeout { state: Option<AgentStateKind>, quiet: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +460,9 @@ pub enum DaemonMsg {
     Reply { id: u64, result: Result<ReplyBody, String> },
     Exit { key: String, code: Option<i32> },
     Agent { key: String, agent: Option<String> },
+    /// An orchestrated agent's state, on start, on change and when its
+    /// parent ends (plan-21 section 2).
+    AgentState { key: String, state: AgentStateKind, quiet: bool, parent: Option<String>, mode: Level },
     SessionAdded { key: String },
     SessionRemoved { key: String },
 }
@@ -313,7 +562,8 @@ mod tests {
     #[test]
     fn messages_round_trip() {
         let requests = vec![
-            ClientMsg::Hello { protocol: PROTOCOL, build: "b".into(), role: "desktop".into() },
+            ClientMsg::Hello { protocol: PROTOCOL, build: "b".into(), role: "desktop".into(), token: None },
+            ClientMsg::Hello { protocol: PROTOCOL, build: "b".into(), role: "agent".into(), token: Some("ab".into()) },
             ClientMsg::List,
             ClientMsg::Spawn {
                 key: "k".into(),
@@ -336,6 +586,36 @@ mod tests {
             ClientMsg::Resync { key: "k".into() },
             ClientMsg::Theme { fg: (1, 2, 3), bg: (4, 5, 6) },
             ClientMsg::Shutdown,
+            ClientMsg::AgentStart {
+                name: name("helper"),
+                kind: "codex".into(),
+                cwd: Some("C:\\src".into()),
+                worktree: Some("try-x".into()),
+                args: Some(vec!["--model".into(), "o3".into()]),
+                split: Some(Split::Down),
+                permission_mode: Some(Level::AcceptEdits),
+            },
+            ClientMsg::AgentStart {
+                name: name("h"),
+                kind: "claude".into(),
+                cwd: None,
+                worktree: None,
+                args: None,
+                split: None,
+                permission_mode: None,
+            },
+            ClientMsg::AgentPrompt { target: target("helper"), text: "fix it\nplease".into(), submit: true },
+            ClientMsg::AgentWait {
+                target: target(KEY),
+                until: vec![AgentStateKind::Idle, AgentStateKind::Blocked],
+                timeout_ms: 600_000,
+            },
+            ClientMsg::PaneRead { target: target("helper"), lines: Some(120), source: ReadSource::Recent },
+            ClientMsg::PaneRead { target: target("helper"), lines: None, source: ReadSource::Screen },
+            ClientMsg::PaneWaitOutput { target: target("helper"), regex: r"done\s*$".into(), timeout_ms: 5 },
+            ClientMsg::PaneRun { target: target("sh"), command: "cargo test".into() },
+            ClientMsg::AgentList,
+            ClientMsg::AgentStop { target: target("helper"), keep_worktree: true },
         ];
         for (i, msg) in requests.into_iter().enumerate() {
             let req = Request { id: i as u64, msg };
@@ -360,10 +640,125 @@ mod tests {
             DaemonMsg::Agent { key: "k".into(), agent: None },
             DaemonMsg::SessionAdded { key: "k".into() },
             DaemonMsg::SessionRemoved { key: "k".into() },
+            DaemonMsg::Reply { id: 6, result: Ok(ReplyBody::Denied { reason: DenyReason::NoRepo }) },
+            DaemonMsg::Reply {
+                id: 7,
+                result: Ok(ReplyBody::AgentStarted {
+                    key: KEY.into(),
+                    mode: Level::Plan,
+                    flags: vec!["--permission-mode".into(), "plan".into()],
+                    worktree: Some("C:\\wt".into()),
+                }),
+            },
+            DaemonMsg::Reply {
+                id: 8,
+                result: Ok(ReplyBody::AgentList {
+                    agents: vec![AgentInfo {
+                        key: KEY.into(),
+                        name: Some(name("helper")),
+                        kind: Some("claude".into()),
+                        state: AgentStateKind::Unknown,
+                        quiet: true,
+                        mode: Level::Bypass,
+                        parent: None,
+                        parent_ended: Some("lead".into()),
+                        worktree: None,
+                    }],
+                }),
+            },
+            DaemonMsg::Reply { id: 9, result: Ok(ReplyBody::AgentState { state: AgentStateKind::Idle, quiet: false }) },
+            DaemonMsg::Reply { id: 10, result: Ok(ReplyBody::Text { text: "a\nb".into() }) },
+            DaemonMsg::Reply { id: 11, result: Ok(ReplyBody::Timeout { state: Some(AgentStateKind::Working), quiet: false }) },
+            DaemonMsg::Reply { id: 12, result: Ok(ReplyBody::Timeout { state: None, quiet: false }) },
+            DaemonMsg::AgentState {
+                key: KEY.into(),
+                state: AgentStateKind::Blocked,
+                quiet: false,
+                parent: Some("p".into()),
+                mode: Level::Default,
+            },
         ];
         for msg in replies {
             let Frame::Control(json) = Frame::control(&msg) else { unreachable!() };
             assert_eq!(parse::<DaemonMsg>(&json).unwrap(), msg);
         }
+    }
+
+    const KEY: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    fn name(s: &str) -> Name {
+        Name::try_from(s.to_string()).unwrap()
+    }
+
+    fn target(s: &str) -> Target {
+        Target::try_from(s.to_string()).unwrap()
+    }
+
+    #[test]
+    fn names_are_checked() {
+        for good in ["a", "helper", "h-2", "a_b", "z0123456789012345678901234567890"] {
+            assert!(Name::try_from(good.to_string()).is_ok(), "{good}");
+        }
+        for bad in ["", "Helper", "2nd", "-a", "_a", "a b", "a.b", "é", "a/../b", "z01234567890123456789012345678901"] {
+            assert!(Name::try_from(bad.to_string()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_is_a_name_or_a_key() {
+        assert_eq!(target("helper"), Target::Name(name("helper")));
+        assert_eq!(target(KEY), Target::Key(KEY.into()));
+        // Keys compare lowercased, as the app makes them.
+        assert_eq!(target(&KEY.to_uppercase()), Target::Key(KEY.into()));
+        for bad in ["", "0f8fad5b-d9cb-469f-a165-70867728950", "0f8fad5bxd9cb-469f-a165-70867728950e", "Helper"] {
+            assert!(Target::try_from(bad.to_string()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_name_on_the_wire_fails_the_whole_message() {
+        let long = "a".repeat(33);
+        for bad in [r#""Helper""#.to_string(), format!(r#""{long}""#), r#""a b""#.into()] {
+            let json = format!(r#"{{"id":1,"t":"agent_prompt","target":{bad},"text":"x","submit":true}}"#);
+            assert!(parse::<Request>(json.as_bytes()).is_err(), "{json}");
+            let json = format!(
+                r#"{{"id":1,"t":"agent_start","name":{bad},"kind":"claude","cwd":null,"worktree":null,"args":null,"split":null,"permission_mode":null}}"#
+            );
+            assert!(parse::<Request>(json.as_bytes()).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn the_wire_spelling_is_fixed() {
+        let req = Request {
+            id: 1,
+            msg: ClientMsg::AgentWait { target: target("h"), until: vec![AgentStateKind::Idle], timeout_ms: 5 },
+        };
+        assert_eq!(
+            String::from_utf8(serde_json::to_vec(&req).unwrap()).unwrap(),
+            r#"{"id":1,"t":"agent_wait","target":"h","until":["idle"],"timeout_ms":5}"#
+        );
+        let denied = serde_json::to_string(&ReplyBody::Denied { reason: DenyReason::NotFound }).unwrap();
+        assert_eq!(denied, r#"{"t":"denied","reason":"not-found"}"#);
+        assert_eq!(serde_json::to_string(&Level::AcceptEdits).unwrap(), r#""accept-edits""#);
+        // An old client's hello, with no token, still parses.
+        let old: Request = parse(br#"{"id":1,"t":"hello","protocol":1,"build":"b","role":"desktop"}"#).unwrap();
+        assert!(matches!(old.msg, ClientMsg::Hello { token: None, .. }));
+    }
+
+    #[test]
+    fn levels_order_loose_to_strict() {
+        assert!(Level::Bypass < Level::AcceptEdits);
+        assert!(Level::AcceptEdits < Level::Plan);
+        assert!(Level::Plan < Level::Default);
+    }
+
+    #[test]
+    fn roles() {
+        assert_eq!(Role::of("desktop"), Role::User);
+        assert_eq!(Role::of("user"), Role::User);
+        assert_eq!(Role::of("agent"), Role::Agent);
+        assert_eq!(Role::of("stalled"), Role::Viewer);
+        assert_eq!(Role::of(""), Role::Viewer);
     }
 }

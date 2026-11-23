@@ -28,6 +28,10 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, R
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+use crate::protocol::ReadSource;
+use crate::waiters::Waiters;
 
 /// Unfetched bytes a client may hold before it is dropped to a resync. An agent
 /// redraw is tens of KB; this is seconds of the heaviest flood.
@@ -499,6 +503,8 @@ struct Inner {
     /// for its opening query for ever, so if the responder goes first the answer
     /// must still be sent.
     owed: Vec<u8>,
+    /// `pane_wait_output` (plan-21 task 3).
+    waiters: Waiters,
 }
 
 pub struct Attached {
@@ -545,6 +551,7 @@ impl Session {
                 eof: false,
                 closed: false,
                 owed: Vec::new(),
+                waiters: Waiters::default(),
             }),
         }
     }
@@ -562,6 +569,7 @@ impl Session {
             return Vec::new();
         }
         let replies = guarded(&mut inner.screen, |s| s.advance(bytes)).unwrap_or_default();
+        inner.waiters.feed(bytes);
         let mut wake = Vec::new();
         let mut answered = false;
         for client in inner.clients.all.values_mut() {
@@ -757,7 +765,30 @@ impl Session {
     }
 
     pub fn set_eof(&self) {
-        self.lock().eof = true;
+        let mut inner = self.lock();
+        inner.eof = true;
+        inner.waiters.close();
+    }
+
+    /// What the screen shows, as plain text (plan-21 `pane_read`). `None` if
+    /// the emulator is gone.
+    pub fn text(&self, source: ReadSource, lines: usize) -> Option<String> {
+        self.lock().screen.as_ref().map(|s| plain_text(s.term.grid(), source, lines))
+    }
+
+    /// Wait for `re` in output that arrives from now on. The receiver gets the
+    /// matched text, or an error once the session has ended.
+    pub fn wait_output(&self, re: regex::bytes::Regex) -> (u64, oneshot::Receiver<String>) {
+        let mut inner = self.lock();
+        let (id, rx) = inner.waiters.add(re);
+        if inner.eof || inner.closed {
+            inner.waiters.close();
+        }
+        (id, rx)
+    }
+
+    pub fn cancel_wait(&self, id: u64) {
+        self.lock().waiters.cancel(id);
     }
 
     /// Nobody will take from this session again. The reader keeps reading to
@@ -768,7 +799,48 @@ impl Session {
         inner.closed = true;
         inner.screen = None;
         inner.clients.all.clear();
+        inner.waiters.close();
     }
+}
+
+/// Rows of the grid as text: `screen` is the visible rows (the bottom
+/// `lines` of them), `recent` the last `lines` rows of scrollback and screen.
+/// A soft-wrapped row joins the next, trailing spaces go, and so do blank
+/// rows at the end.
+fn plain_text(g: &Grid<Cell>, source: ReadSource, lines: usize) -> String {
+    let rows = g.screen_lines() as i32;
+    let lines = lines.min(i32::MAX as usize) as i32;
+    let floor = match source {
+        ReadSource::Screen => 0,
+        ReadSource::Recent => -(g.history_size() as i32),
+    };
+    let top = rows.saturating_sub(lines).max(floor);
+    let cols = g.columns();
+    let mut out = String::new();
+    let mut line = String::new();
+    for li in top..rows {
+        let row = &g[Line(li)];
+        for x in 0..cols {
+            let c = &row[Column(x)];
+            if c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            line.push(c.c);
+            if let Some(zw) = c.zerowidth() {
+                line.extend(zw);
+            }
+        }
+        if cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+            continue;
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+        line.clear();
+    }
+    out.push_str(line.trim_end());
+    let end = out.trim_end().len();
+    out.truncate(end);
+    out
 }
 
 #[cfg(test)]
@@ -1291,5 +1363,53 @@ mod tests {
         assert_eq!(s.take(late).bytes, RESET_ONLY, "no snapshot left to offer");
         s.feed(b"more");
         assert_eq!(s.take(late).bytes, b"more");
+    }
+
+    #[test]
+    fn text_joins_a_soft_wrapped_line_and_trims() {
+        let s = Session::new(10, 4);
+        // 15 characters wrap onto a second row; the hard break after does not.
+        s.feed(b"\x1b[31mabcdefghij\x1b[0mklmno   \r\nnext\r\n");
+        assert_eq!(s.text(ReadSource::Screen, 100).unwrap(), "abcdefghijklmno\nnext");
+    }
+
+    #[test]
+    fn text_keeps_wide_glyphs_once() {
+        let s = Session::new(10, 3);
+        s.feed("日本 ok".as_bytes());
+        assert_eq!(s.text(ReadSource::Screen, 100).unwrap(), "日本 ok");
+    }
+
+    #[test]
+    fn recent_reaches_into_scrollback_and_screen_does_not() {
+        let s = Session::new(20, 3);
+        for i in 0..10 {
+            s.feed(format!("line {i}\r\n").as_bytes());
+        }
+        s.feed(b"$ ");
+        assert_eq!(s.text(ReadSource::Screen, 100).unwrap(), "line 8\nline 9\n$");
+        assert_eq!(s.text(ReadSource::Screen, 1).unwrap(), "$");
+        assert_eq!(s.text(ReadSource::Recent, 4).unwrap(), "line 7\nline 8\nline 9\n$");
+        assert!(s.text(ReadSource::Recent, 1000).unwrap().starts_with("line 0\n"));
+    }
+
+    #[test]
+    fn a_waiter_on_an_ended_session_ends_at_once() {
+        let s = Session::new(20, 3);
+        let (_, mut live) = s.wait_output(crate::waiters::compile("x").unwrap());
+        s.set_eof();
+        assert!(live.try_recv().is_err());
+        let (_, mut late) = s.wait_output(crate::waiters::compile("x").unwrap());
+        assert!(matches!(late.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn a_waiter_ignores_what_came_before_it() {
+        let s = Session::new(40, 5);
+        s.feed(b"ready\r\n");
+        let (_, mut rx) = s.wait_output(crate::waiters::compile("^ready$").unwrap());
+        assert!(rx.try_recv().is_err());
+        s.feed(b"ready\r\n");
+        assert_eq!(rx.try_recv().unwrap(), "ready");
     }
 }

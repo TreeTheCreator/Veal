@@ -4,8 +4,8 @@
 //
 // Usage: node scripts/build-daemon.mjs [--release] [--sidecar]
 //
-// `--sidecar` also copies the release exe to
-// src-tauri/binaries/veal-daemon-x86_64-pc-windows-msvc.exe, where
+// `--sidecar` also copies the release exes to
+// src-tauri/binaries/{veal-daemon,vl}-x86_64-pc-windows-msvc.exe, where
 // `bundle.externalBin` in tauri.bundle.conf.json picks it up (plan-19 7.1).
 // `pnpm bundle` runs it that way; a plain `pnpm tauri build` has no daemon.
 import { spawnSync } from "node:child_process";
@@ -27,17 +27,21 @@ if (run.error) {
 }
 if (run.status !== 0) process.exit(run.status ?? 1);
 
+// `vl.exe` (plan-21) is a bin of the same package, so it is built above and
+// goes next to the daemon: each pane's PATH starts with the daemon's folder.
 if (sidecar) {
-  const src = "src-tauri/target/release/veal-daemon.exe";
-  const dest = "src-tauri/binaries/veal-daemon-x86_64-pc-windows-msvc.exe";
   mkdirSync("src-tauri/binaries", { recursive: true });
-  try {
-    copyFileSync(src, dest);
-  } catch (e) {
-    const busy = e.code === "EBUSY" || e.code === "EPERM";
-    console.error(`build-daemon: could not copy ${src} to ${dest}: ${e.message}`);
-    if (busy) console.error("build-daemon: a veal-daemon.exe started from that file is still running; stop it and run again.");
-    process.exit(1);
+  for (const name of ["veal-daemon", "vl"]) {
+    const src = `src-tauri/target/release/${name}.exe`;
+    const dest = `src-tauri/binaries/${name}-x86_64-pc-windows-msvc.exe`;
+    try {
+      copyFileSync(src, dest);
+    } catch (e) {
+      const busy = e.code === "EBUSY" || e.code === "EPERM";
+      console.error(`build-daemon: could not copy ${src} to ${dest}: ${e.message}`);
+      if (busy) console.error(`build-daemon: a ${name}.exe started from that file is still running; stop it and run again.`);
+      process.exit(1);
+    }
+    console.log(`build-daemon: ${dest}`);
   }
-  console.log(`build-daemon: ${dest}`);
 }

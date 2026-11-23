@@ -32,8 +32,8 @@ const READ_BUF: usize = 16 * 1024;
 const FIRST_CLIENT: ClientId = 0;
 
 /// Sessions that may run at once. Mirrors `PANE_CAP` in src/layout/tree.ts,
-/// and a test holds the two together: no client can make a fifth (plan-19).
-pub const MAX_SESSIONS: usize = 4;
+/// and a test holds the two together: no client can make a seventh (plan-19, plan-21).
+pub const MAX_SESSIONS: usize = 6;
 
 /// How long an answer a client left owing waits for that client's own answer,
 /// which a page reload can leave in flight.
@@ -52,6 +52,10 @@ pub struct SpawnOptions {
     /// A dev build sends its whole environment, so a dev shell's variables
     /// still reach its panes (plan-19 5.3).
     pub env_overlay: Option<Vec<(String, String)>>,
+    /// Put in front of the pane's `PATH`, after the fresh environment is
+    /// read: the folder holding `vl.exe`, so it resolves in every pane with
+    /// no global install (plan-21 section 4).
+    pub path_front: Option<std::path::PathBuf>,
 }
 
 struct PtyHandle {
@@ -254,6 +258,20 @@ impl PtyRegistry {
         on_data_ready: DataReady,
         on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
     ) -> Result<Opened, String> {
+        self.open_with(key, opts, move || env, on_data_ready, on_exit)
+    }
+
+    /// `open`, with the environment made only if a shell is really started:
+    /// the daemon mints the session's token there (plan-21 section 1), and
+    /// an attach to a running key must not mint one.
+    pub fn open_with(
+        self: &Arc<Self>,
+        key: &str,
+        opts: SpawnOptions,
+        make_env: impl FnOnce() -> Vec<(String, String)>,
+        on_data_ready: DataReady,
+        on_exit: impl FnOnce(u32, Option<i32>) + Send + 'static,
+    ) -> Result<Opened, String> {
         let _one_at_a_time = self.opening.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(opened) = self.attach_key(key, opts.cols, opts.rows, Arc::clone(&on_data_ready)) {
             return Ok(opened);
@@ -262,7 +280,7 @@ impl PtyRegistry {
         if live >= MAX_SESSIONS {
             return Err(format!("already running {MAX_SESSIONS} terminals"));
         }
-        let id = self.start(Some(key.to_string()), opts, env, Some(on_data_ready), on_exit)?;
+        let id = self.start(Some(key.to_string()), opts, make_env(), Some(on_data_ready), on_exit)?;
         Ok(Opened { id, client: FIRST_CLIENT, exit: None, agent: None })
     }
 
@@ -372,10 +390,18 @@ impl PtyRegistry {
         cmd.env("TERM", "xterm-256color");
         // Tells the `veal` launchers not to exit this shell after launching.
         cmd.env("VEAL_PANE", "1");
-        // For a VPN that exposes a local HTTP proxy rather than routing the
-        // whole machine: proxy-aware CLIs (curl, git, npm, pip) pick these up.
+        // The proxy, for a VPN that exposes a local HTTP proxy rather than
+        // routing the whole machine: proxy-aware CLIs (curl, git, npm, pip)
+        // pick these up. And the daemon's `VEAL_*` identity (plan-21).
         for (key, value) in env {
             cmd.env(key, value);
+        }
+        if let Some(dir) = &opts.path_front {
+            let rest = cmd.get_env("PATH").map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default();
+            let parts = std::iter::once(dir.clone()).chain(rest.into_iter().filter(|p| p != dir));
+            if let Ok(joined) = std::env::join_paths(parts) {
+                cmd.env("PATH", joined);
+            }
         }
 
         let mut child = pair
@@ -560,6 +586,17 @@ impl PtyRegistry {
         self.id_of(key)
     }
 
+    /// A key's session, for reading its screen or waiting on its output
+    /// (plan-21 task 3).
+    pub fn session_for(&self, key: &str) -> Option<(u32, Arc<Session>)> {
+        self.sessions.lock().unwrap().iter().find(|(_, e)| e.key == key).map(|(id, e)| (*id, Arc::clone(&e.session)))
+    }
+
+    /// The agent last detected in a key's session.
+    pub fn agent_for(&self, key: &str) -> Option<String> {
+        self.sessions.lock().unwrap().values().find(|e| e.key == key).and_then(|e| e.agent.clone())
+    }
+
     /// Sessions whose child is still running.
     pub fn live_count(&self) -> usize {
         self.sessions.lock().unwrap().values().filter(|e| e.session.exit().is_none()).count()
@@ -729,6 +766,7 @@ mod tests {
             rows: 24,
             shell: Some(echo_shell()),
             env_overlay: None,
+            path_front: None,
         }
     }
 
@@ -857,6 +895,7 @@ mod tests {
                     rows: 24,
                     shell: Some(echo_shell()),
                     env_overlay: None,
+                    path_front: None,
                 },
                 move |id| {
                     let _ = ready_tx.send(id);
@@ -940,6 +979,7 @@ mod tests {
                     rows: 24,
                     shell: Some(echo_shell()),
                     env_overlay: None,
+                    path_front: None,
                 },
                 |_| {},
                 |_, _| {},
@@ -965,6 +1005,7 @@ mod tests {
                     rows: 24,
                     shell: Some(echo_shell()),
                     env_overlay: None,
+                    path_front: None,
                 },
                 proxy_env(&resolved, None),
                 move |id| {
@@ -1011,6 +1052,7 @@ mod tests {
                         rows: 24,
                         shell: Some(echo_shell()),
                         env_overlay: overlay,
+                        path_front: None,
                     },
                     move |id| {
                         let _ = ready_tx.send(id);
@@ -1045,7 +1087,7 @@ mod tests {
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let spawn = |shell: &str| {
             registry.spawn(
-                SpawnOptions { cwd: cwd.clone(), cols: 80, rows: 24, shell: Some(shell.into()), env_overlay: None },
+                SpawnOptions { cwd: cwd.clone(), cols: 80, rows: 24, shell: Some(shell.into()), env_overlay: None, path_front: None },
                 |_| {},
                 |_, _| {},
             )
@@ -1103,13 +1145,50 @@ mod tests {
         registry.kill_all();
     }
 
+    /// `vl` resolves in a pane with no global install (plan-21 section 4): the
+    /// folder goes in front of the fresh `PATH`, which is otherwise kept.
+    #[cfg(windows)]
     #[test]
-    fn a_fifth_session_is_refused_and_an_attach_is_not() {
+    fn path_front_goes_first_in_the_pane() {
+        let dir = std::env::temp_dir().join(format!("veal-path-front-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `666` is only in the probe's output, never in the typed command.
+        // `set /a` prints only at an interactive prompt, so echo it.
+        std::fs::write(dir.join("veal-path-probe.cmd"), "@set /a x=600+66 >nul\r\n@echo %x%\r\n").unwrap();
+        let registry = Arc::new(PtyRegistry::default());
+        let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+        let id = registry
+            .spawn(
+                SpawnOptions { path_front: Some(dir.clone()), shell: Some(echo_shell()), ..temp_opts() },
+                move |id| {
+                    let _ = ready_tx.send(id);
+                },
+                |_, _| {},
+            )
+            .expect("spawn");
+        let mut out = Vec::new();
+        read_until(&registry, id, &ready_rx, &mut out, Duration::from_secs(10), |b| b.windows(4).any(|w| w == b"\x1b[6n"));
+        registry.write(id, b"\x1b[1;1R").unwrap();
+        read_until(&registry, id, &ready_rx, &mut out, Duration::from_secs(10), |b| b.contains(&b'>'));
+        // `where` finds a system tool, so the rest of PATH survived.
+        registry.write(id, b"veal-path-probe & where where.exe\r\n").unwrap();
+        let found = read_until(&registry, id, &ready_rx, &mut out, Duration::from_secs(10), |b| {
+            let s = String::from_utf8_lossy(b).to_ascii_lowercase();
+            s.contains("666") && s.contains(r"system32\where.exe")
+        });
+        registry.kill(id).ok();
+        assert!(found, "{:?}", String::from_utf8_lossy(&out));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_seventh_session_is_refused_and_an_attach_is_not() {
         let registry = Arc::new(PtyRegistry::default());
         for i in 0..MAX_SESSIONS {
             open_key(&registry, &format!("cap-{i}")).expect("spawn");
         }
-        assert_eq!(open_key(&registry, "cap-extra").err(), Some("already running 4 terminals".to_string()));
+        assert_eq!(MAX_SESSIONS, 6);
+        assert_eq!(open_key(&registry, "cap-extra").err(), Some("already running 6 terminals".to_string()));
         assert!(open_key(&registry, "cap-0").is_ok(), "attaching makes nothing new");
         registry.kill_key("cap-1").unwrap();
         assert!(open_key(&registry, "cap-extra").is_ok(), "killing one makes room");

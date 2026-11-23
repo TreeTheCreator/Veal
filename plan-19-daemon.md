@@ -537,7 +537,7 @@ Client to daemon:
 
 | Message | Notes |
 |---|---|
-| `hello { protocol, build, role }` | First message. Mismatch is section 8. |
+| `hello { protocol, build, role, token? }` | First message. Mismatch is section 8. Roles and `token`: plan-21 section 1. |
 | `list` | Sessions and tombstones: key, cwd, pid, agent, exit code, size. |
 | `spawn { key, cwd, cols, rows, shell, proxy…, env? }` | Idempotent by key. At the cap: an error. |
 | `attach { key, cols, rows, responder, controller }` | Resize if controller, then snapshot, atomically. Reply includes the current agent. |
@@ -547,9 +547,11 @@ Client to daemon:
 | `kill { key }`, `forget { key }` | Kill a session; drop a tombstone. |
 | `theme { fg, bg }` | For OSC 10/11 while headless. |
 | `shutdown` | Kill everything and exit. |
+| `agent_start`, `agent_prompt`, `agent_wait`, `agent_list`, `agent_stop`, `pane_read`, `pane_wait_output`, `pane_run` | Orchestration, plan-21 section 2. Added in protocol 2. |
 
-Daemon to client: `output`, `snapshot`, `exit`, `agent`, `session_added`,
-`session_removed`.
+Daemon to client: `output`, `snapshot`, `exit`, `agent`, `agent_state`,
+`session_added`, `session_removed`. Replies may be `denied { reason }`
+(plan-21).
 
 **`attach` must report the agent.** `agents::tick` only reports changes
 (`agents.rs:153`), so a client attaching to a running `claude` would

@@ -69,7 +69,8 @@ describe("reconcile (plan-19, section 5)", () => {
   });
 
   it("adopts no further than the cap", () => {
-    const r = reconcile(tree(1, 2, 3), 4, [running("x"), running("y")]);
+    const ids = Array.from({ length: PANE_CAP - 1 }, (_, i) => i + 1);
+    const r = reconcile(tree(...ids), PANE_CAP, [running("x"), running("y")]);
     expect(panes(r.tree)).toHaveLength(PANE_CAP);
     expect(keys(r.tree)).toContain("x");
   });

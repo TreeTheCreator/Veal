@@ -25,7 +25,7 @@ export type LayoutNode = PaneNode | SplitNode;
 export type Path = number[];
 
 /** Soft cap on simultaneous panes; the mockup's `CAP`. `MAX_SESSIONS` in pty.rs mirrors it. */
-export const PANE_CAP = 4;
+export const PANE_CAP = 6;
 
 /** Leaves in DOM order. */
 export function panes(node: LayoutNode | null, out: PaneNode[] = []): PaneNode[] {

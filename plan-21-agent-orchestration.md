@@ -1,10 +1,78 @@
 # Veal — plan for step 21: Agents drive the daemon
 
-Status: plan complete 2026-11-23 on branch `agent-orchestration`. Nothing
-built. Depends on step 20 (`plan-19-daemon.md`) sections 4–7: the protocol,
-session keys, the pipe and `core/client.rs`. Sections 1–2 here go into step
-20's protocol before it is frozen (decision 10), so step 20 section 4 gains
-these messages and its `hello` gains the `agent` role.
+Status: tasks 1–3 built 2026-11-23 on branch `agent-orchestration`
+(merged with `main` at v0.1.3, which has the daemon). Tasks 4–11 not
+started. Depends on step 20 (`plan-19-daemon.md`) sections 4–7: the protocol,
+session keys, the pipe and `core/client.rs`. Step 20 section 4 lists the new
+messages and points here.
+
+### Progress notes (2026-11-23)
+
+What changed from the plan while building tasks 1–2, and why:
+
+- **Protocol 2, not "before it is frozen".** v0.1.3 shipped the daemon with
+  protocol 1, so decision 10 could not hold. `PROTOCOL` is now 2. An update
+  stops the daemon first (plan-19 7.4), so installs stay in step; a stray
+  old daemon gets plan-19's mismatch prompt.
+- **Roles.** `hello.role` stays a string, read by `protocol::Role::of`:
+  `desktop` (the window) and `user` (plan-20 remotes) are the user role,
+  `agent` needs a live token, and anything else gets `list` **and
+  `shutdown`**, not `list` only, because the installer's `veal-daemon --stop`
+  says hello as `installer` and must still stop the daemon. An agent may send
+  `list` and the orchestration messages only; anything else gets
+  `denied: scope`. Only a user-role client can attach, so only it can type.
+- **Denials are replies.** `ReplyBody::Denied { reason }`, an `Ok` reply, so
+  `Err(String)` stays free text. Reply bodies for later tasks are fixed now:
+  `agent_started`, `agent_list`, `agent_state`, `text`, `timeout`.
+- **Level order.** Loose to strict is `bypass`, `accept-edits`, `plan`,
+  `default`, as in task 5, so "plan falls back to default" is the stricter
+  fallback that section 8 asks for.
+- **Token lifetime.** A token is minted only when a shell really starts
+  (`PtyRegistry::open_with`), never on an attach. It stops working when the
+  process exits, and the session's children are orphaned then too
+  (`Orchestra::ended`, ahead of task 4.7). The entry itself stays while the
+  pane shows the tombstone, and goes on `kill` or `forget`.
+- **`PATH`.** `SpawnOptions::path_front` puts the daemon's own folder in
+  front of the pane's fresh `PATH`, so plan-19's "new PATH entries reach new
+  panes" still holds. `vl.exe` must be bundled next to `veal-daemon.exe`
+  (task 3).
+- **The token isn't a security boundary.** The pipe is the user's, so code
+  in a pane can still claim `desktop`. Tokens keep a well-behaved agent to
+  its own children, which is what this plan needs. Said so in `orchestra.rs`.
+
+Task 3:
+
+- **`vl` is a library module plus a thin bin.** Parsing, the request, the
+  printed reply and the exit code live in `daemon/src/vl.rs` (unit tested);
+  `daemon/src/bin/vl.rs` does the I/O. No `clap`: it isn't in the lock file,
+  and the hand-rolled parser is about 80 lines. `vl agent …` says "not in this
+  version yet" until task 4.
+- **`.` is this pane.** `vl pane read .` uses `VEAL_SESSION`. A pattern or
+  command with options of its own goes after `--`.
+- **Text for `pane_wait_output`.** `waiters.rs` strips escapes from the raw
+  stream (it always runs, so a waiter never starts mid-sequence). CR goes,
+  a CSI move to another row (`H f d E F`) reads as a newline and `CSI C` as a
+  space, because ConPTY draws line breaks and runs of spaces that way.
+  Patterns are compiled multi-line (`^`/`$` per line) with a 1 MB size limit,
+  so a short pattern can't compile into a huge program. Waits are capped at
+  a day.
+- **`pane_read`.** `screen` returns the visible rows (the bottom `--lines` of
+  them); `recent` returns the last `--lines` rows (default 120) of scrollback
+  and screen. A read covers at most the scrollback plus 500 rows.
+- **`pane_run`** needs "Agents may start agents" (`State::agents_may_start`,
+  off; task 4 reads it from the settings file, task 8 adds the toggle). It
+  takes one line, and it's refused with `scope` while an agent is detected
+  in the target.
+- **Names resolve per caller.** An agent's name is looked up among its
+  children; for the user role, among all named sessions, and only if exactly
+  one has it. A key that isn't live is `not-found`; a live key outside the
+  caller's scope is `scope`.
+- **A refused token** comes back from `Client::connect_as` as
+  `PermissionDenied`; `vl` prints why and exits 3.
+- **Bundling.** `build-daemon.mjs --sidecar` copies `vl.exe` too,
+  `tauri.bundle.conf.json` lists it in `externalBin`, and `release.mjs` fails
+  if the installer doesn't install it. No release bundle has been built
+  with it yet.
 
 ## Goal
 

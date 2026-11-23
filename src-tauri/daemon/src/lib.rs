@@ -6,14 +6,17 @@
 
 #[cfg(windows)]
 pub mod tray;
+pub mod vl;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use veal_core::protocol::{self, ClientMsg, DaemonMsg, Decoder, Frame, ReplyBody, Request, PROTOCOL};
+use veal_core::orchestra::{Caller, Orchestra};
+use veal_core::protocol::{self, ClientMsg, DaemonMsg, Decoder, DenyReason, Frame, ReadSource, ReplyBody, Request, Role, PROTOCOL};
 use veal_core::pty::{DataReady, PtyRegistry, SpawnOptions};
 use veal_core::session::ClientId;
 use veal_core::{agents, proxy, vlog};
@@ -86,6 +89,15 @@ pub struct State {
     busy_at: Mutex<Instant>,
     /// Exits the process; a test swaps it out.
     exit: Box<dyn Fn() + Send + Sync>,
+    /// Tokens and parent links (plan-21 section 1).
+    pub orchestra: Orchestra,
+    /// The pipe this daemon listens on, for `VEAL_PIPE` in each pane.
+    pipe: OnceLock<String>,
+    /// The folder holding `vl.exe`, put in front of each pane's `PATH`.
+    tools: Option<PathBuf>,
+    /// "Agents may start agents" (plan-21 section 6). Off: reads work, and
+    /// starting, prompting, running and stopping are denied.
+    agents_may_start: AtomicBool,
 }
 
 impl State {
@@ -113,7 +125,51 @@ impl State {
             protocol,
             busy_at: Mutex::new(Instant::now()),
             exit,
+            orchestra: Orchestra::default(),
+            pipe: OnceLock::new(),
+            // Installed, `vl.exe` sits next to `veal-daemon.exe` and `veal.exe`.
+            tools: std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
+            agents_may_start: AtomicBool::new(false),
         })
+    }
+
+    /// Record the pipe's name, for `VEAL_PIPE`. `run` does this; a test over
+    /// an in-memory stream may too.
+    pub fn set_pipe(&self, name: &str) {
+        let _ = self.pipe.set(name.to_string());
+    }
+
+    /// What a new session called `key` is told about itself: who it is, its
+    /// token, and where to reach the daemon (plan-21 section 1).
+    fn identity(&self, key: &str) -> Vec<(String, String)> {
+        let token = self.orchestra.fresh(key);
+        let mut env = vec![("VEAL_SESSION".to_string(), key.to_string()), ("VEAL_TOKEN".to_string(), token)];
+        if let Some(pipe) = self.pipe.get() {
+            env.push(("VEAL_PIPE".to_string(), pipe.clone()));
+        }
+        env
+    }
+
+    /// A session left for good: its entry goes, and its children are orphans.
+    fn session_gone(&self, key: &str) {
+        self.orchestra.remove(key);
+    }
+
+    /// The "Agents may start agents" setting.
+    pub fn set_agents_may_start(&self, on: bool) {
+        self.agents_may_start.store(on, Ordering::SeqCst);
+    }
+
+    /// The live session a request means, if the caller may act on it.
+    fn target(&self, caller: &Caller, target: &protocol::Target) -> Result<String, DenyReason> {
+        let key = self.orchestra.resolve(caller, target).ok_or(DenyReason::NotFound)?;
+        if self.registry.id_for(&key).is_none() {
+            return Err(DenyReason::NotFound);
+        }
+        if !self.orchestra.can_act(caller, &key) {
+            return Err(DenyReason::Scope);
+        }
+        Ok(key)
     }
 
     fn broadcast(&self, msg: &DaemonMsg) {
@@ -210,6 +266,10 @@ where
     let mut buf = vec![0u8; 64 * 1024];
     let mut hello = false;
     let mut matched = false;
+    let mut role = Role::Viewer;
+    // An agent is its token's session; anyone else that gets past `allowed`
+    // to an orchestration message is the user.
+    let mut caller = Caller::User;
     'read: loop {
         let n = match rd.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -235,13 +295,24 @@ where
                         }
                     };
                     if !hello {
-                        let ClientMsg::Hello { protocol: theirs, build, role } = &req.msg else {
+                        let ClientMsg::Hello { protocol: theirs, build, role: said, token } = &req.msg else {
                             vlog!("[daemon] conn {conn}: first message was not hello");
                             break 'read;
                         };
                         hello = true;
                         matched = *theirs == state.protocol;
-                        vlog!("[daemon] conn {conn}: hello {role} protocol {theirs} build {build}");
+                        role = Role::of(said);
+                        vlog!("[daemon] conn {conn}: hello {said} protocol {theirs} build {build}");
+                        if role == Role::Agent {
+                            let key = token.as_deref().and_then(|t| state.orchestra.key_for_token(t));
+                            let Some(key) = key.filter(|_| matched) else {
+                                vlog!("[daemon] conn {conn}: agent with no live token");
+                                let denied = ReplyBody::Denied { reason: DenyReason::Scope };
+                                let _ = tx.send(Out::Frame(reply(req.id, Ok(denied))));
+                                break 'read;
+                            };
+                            caller = Caller::Agent(key);
+                        }
                         let body = ReplyBody::Hello {
                             protocol: state.protocol,
                             build: state.build.clone(),
@@ -250,7 +321,7 @@ where
                         let _ = tx.send(Out::Frame(reply(req.id, Ok(body))));
                         if matched {
                             state.conns.lock().unwrap().insert(conn, tx.clone());
-                            if role == "desktop" {
+                            if said == "desktop" {
                                 state.desktops.lock().unwrap().insert(conn);
                             }
                         }
@@ -261,9 +332,14 @@ where
                         let _ = tx.send(Out::Frame(reply(req.id, Err("protocol mismatch".into()))));
                         continue;
                     }
-                    dispatch(&state, &tx, &held, req);
+                    if !allowed(role, &req.msg) {
+                        let _ = tx.send(Out::Frame(reply(req.id, Ok(ReplyBody::Denied { reason: DenyReason::Scope }))));
+                        continue;
+                    }
+                    dispatch(&state, &tx, &held, &caller, req);
                 }
                 Frame::Input { session, bytes } => {
+                    // Only a user-role client can attach, so only it can type.
                     let attached = held.lock().unwrap().by_id.contains_key(&session);
                     if attached {
                         if let Err(e) = state.registry.write(session, &bytes) {
@@ -292,7 +368,17 @@ where
     vlog!("[daemon] conn {conn} closed");
 }
 
-fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mutex<Held>>, req: Request) {
+/// What each role may send (plan-21 section 1). Anything that is neither the
+/// window nor an agent may look, or end it all: the installer's `--stop`.
+fn allowed(role: Role, msg: &ClientMsg) -> bool {
+    match role {
+        Role::User => true,
+        Role::Agent => matches!(msg, ClientMsg::List) || msg.is_orchestration(),
+        Role::Viewer => matches!(msg, ClientMsg::List | ClientMsg::Shutdown),
+    }
+}
+
+fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mutex<Held>>, caller: &Caller, req: Request) {
     let id = req.id;
     let answer = |result: Result<ReplyBody, String>| {
         if id != 0 {
@@ -320,16 +406,23 @@ fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mute
                 let exit_key = key.clone();
                 let on_exit = move |_id: u32, code: Option<i32>| {
                     if let Some(state) = weak.upgrade() {
+                        state.orchestra.ended(&exit_key);
                         state.broadcast(&DaemonMsg::Exit { key: exit_key, code });
                     }
                 };
                 let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let resolved = proxy::resolve_setting(proxy_mode.as_deref(), proxy_port.as_deref());
                     let penv = proxy::proxy_env(&resolved, proxy_bypass.as_deref());
-                    let opts = SpawnOptions { cwd, cols, rows, shell, env_overlay: env };
-                    state.registry.open(&key, opts, penv, ready, on_exit)
+                    let path_front = state.tools.clone();
+                    let opts = SpawnOptions { cwd, cols, rows, shell, env_overlay: env, path_front };
+                    let make_env = || penv.into_iter().chain(state.identity(&key)).collect();
+                    state.registry.open_with(&key, opts, make_env, ready, on_exit)
                 }))
                 .unwrap_or_else(|_| Err("spawn panicked".into()));
+                if opened.is_err() && state.registry.id_for(&key).is_none() {
+                    // A token minted for a shell that never started.
+                    state.session_gone(&key);
+                }
                 match opened {
                     Ok(o) => {
                         if before.is_none() {
@@ -403,6 +496,7 @@ fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mute
                 }
             }
             if existed {
+                state.session_gone(&key);
                 state.broadcast(&DaemonMsg::SessionRemoved { key });
             }
             answer(result);
@@ -411,6 +505,7 @@ fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mute
             let existed = state.registry.id_for(&key).is_some();
             state.registry.forget_key(&key);
             if existed && state.registry.id_for(&key).is_none() {
+                state.session_gone(&key);
                 state.broadcast(&DaemonMsg::SessionRemoved { key });
             }
             answer(Ok(ReplyBody::Ok));
@@ -423,8 +518,94 @@ fn dispatch(state: &Arc<State>, tx: &mpsc::UnboundedSender<Out>, held: &Arc<Mute
             answer(Ok(ReplyBody::Ok));
             let _ = tx.send(Out::Shutdown);
         }
+        ClientMsg::PaneRead { target, lines, source } => {
+            let denied = |reason| Ok(ReplyBody::Denied { reason });
+            answer(match state.target(caller, &target) {
+                Err(reason) => denied(reason),
+                Ok(key) => match state.registry.session_for(&key) {
+                    None => denied(DenyReason::NotFound),
+                    Some((_, session)) => {
+                        // Default: every visible row, or 120 rows back.
+                        let lines = lines.map_or(
+                            match source {
+                                ReadSource::Screen => MAX_READ,
+                                ReadSource::Recent => 120,
+                            },
+                            |n| (n as usize).min(MAX_READ),
+                        );
+                        session
+                            .text(source, lines)
+                            .map(|text| ReplyBody::Text { text })
+                            .ok_or_else(|| "this pane has no screen to read".to_string())
+                    }
+                },
+            });
+        }
+        ClientMsg::PaneWaitOutput { target, regex, timeout_ms } => {
+            let session = match state.target(caller, &target) {
+                Ok(key) => state.registry.session_for(&key).map(|(_, s)| s).ok_or(DenyReason::NotFound),
+                Err(reason) => Err(reason),
+            };
+            let session = match session {
+                Ok(s) => s,
+                Err(reason) => return answer(Ok(ReplyBody::Denied { reason })),
+            };
+            let re = match veal_core::waiters::compile(&regex) {
+                Ok(re) => re,
+                Err(e) => return answer(Err(format!("bad pattern: {e}"))),
+            };
+            let (wait, rx) = session.wait_output(re);
+            let tx = tx.clone();
+            let limit = Duration::from_millis(timeout_ms.min(MAX_WAIT_MS));
+            tokio::spawn(async move {
+                let result = match tokio::time::timeout(limit, rx).await {
+                    Ok(Ok(text)) => Ok(ReplyBody::Text { text }),
+                    Ok(Err(_)) => Err("the session ended".to_string()),
+                    Err(_) => {
+                        session.cancel_wait(wait);
+                        Ok(ReplyBody::Timeout { state: None, quiet: false })
+                    }
+                };
+                if id != 0 {
+                    let _ = tx.send(Out::Frame(reply(id, result)));
+                }
+            });
+        }
+        ClientMsg::PaneRun { target, command } => {
+            if !state.agents_may_start.load(Ordering::SeqCst) {
+                return answer(Ok(ReplyBody::Denied { reason: DenyReason::Disabled }));
+            }
+            let key = match state.target(caller, &target) {
+                Ok(key) => key,
+                Err(reason) => return answer(Ok(ReplyBody::Denied { reason })),
+            };
+            if command.contains(['\r', '\n']) {
+                return answer(Err("pane_run takes one line".into()));
+            }
+            // Typing into an agent's prompt is `agent_prompt`'s job.
+            if state.registry.agent_for(&key).is_some() {
+                return answer(Ok(ReplyBody::Denied { reason: DenyReason::Scope }));
+            }
+            let result = match state.registry.id_for(&key) {
+                Some(sid) => state.registry.write(sid, format!("{command}\r").as_bytes()).map(|()| ReplyBody::Ok),
+                None => Ok(ReplyBody::Denied { reason: DenyReason::NotFound }),
+            };
+            answer(result);
+        }
+        // The wire format is fixed; these come in plan-21 tasks 4-7.
+        ClientMsg::AgentStart { .. }
+        | ClientMsg::AgentPrompt { .. }
+        | ClientMsg::AgentWait { .. }
+        | ClientMsg::AgentList
+        | ClientMsg::AgentStop { .. } => answer(Ok(ReplyBody::Denied { reason: DenyReason::Disabled })),
     }
 }
+
+/// The most rows one `pane_read` returns: all the scrollback and a screen.
+const MAX_READ: usize = veal_core::session::SCROLLBACK + 500;
+
+/// The longest any wait may be asked to run: a day.
+const MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
 
 async fn write_loop<W>(state: Arc<State>, mut wr: W, mut rx: mpsc::UnboundedReceiver<Out>, held: Arc<Mutex<Held>>)
 where
@@ -493,6 +674,7 @@ pub async fn run(state: Arc<State>, name: &str, idle: Duration, on_listening: im
         Err(e) => return Err(e),
     };
     vlog!("[daemon] listening on {name}, build {}", state.build);
+    state.set_pipe(name);
     state.start_agents();
     on_listening();
 
@@ -608,12 +790,27 @@ mod tests {
     }
 
     async fn hello(state: &Arc<State>, protocol: u32) -> (Peer, Result<ReplyBody, String>) {
-        hello_as(state, protocol, "test").await
+        hello_as(state, protocol, "user").await
     }
+
+    async fn hello_agent(state: &Arc<State>, token: Option<&str>) -> (Peer, Result<ReplyBody, String>) {
+        let mut p = connect(state);
+        let msg = ClientMsg::Hello {
+            protocol: PROTOCOL,
+            build: "t".into(),
+            role: "agent".into(),
+            token: token.map(String::from),
+        };
+        let id = p.send(msg).await;
+        let r = p.reply(id).await;
+        (p, r)
+    }
+
+    const DENIED_SCOPE: Result<ReplyBody, String> = Ok(ReplyBody::Denied { reason: DenyReason::Scope });
 
     async fn hello_as(state: &Arc<State>, protocol: u32, role: &str) -> (Peer, Result<ReplyBody, String>) {
         let mut p = connect(state);
-        let id = p.send(ClientMsg::Hello { protocol, build: "t".into(), role: role.into() }).await;
+        let id = p.send(ClientMsg::Hello { protocol, build: "t".into(), role: role.into(), token: None }).await;
         let r = p.reply(id).await;
         (p, r)
     }
@@ -700,11 +897,191 @@ mod tests {
         let a = opened(p.req(spawn_msg("a")).await);
         let again = opened(p.req(spawn_msg("a")).await);
         assert_eq!(a.0, again.0, "same session");
-        for k in ["b", "c", "d"] {
+        for k in ["b", "c", "d", "e", "f"] {
             opened(p.req(spawn_msg(k)).await);
         }
-        let id = p.send(spawn_msg("e")).await;
-        assert!(p.reply(id).await.unwrap_err().contains("already running"));
+        let id = p.send(spawn_msg("g")).await;
+        assert_eq!(p.reply(id).await.unwrap_err(), "already running 6 terminals");
+        assert!(state.orchestra.get("g").is_none(), "no entry for a refused spawn");
+        assert_eq!(state.orchestra.len(), 6);
+        state.registry.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_needs_a_live_token() {
+        let state = test_state();
+        let (mut p, r) = hello_agent(&state, None).await;
+        assert_eq!(r, DENIED_SCOPE);
+        assert!(p.frame().await.is_none(), "closed");
+        let (mut p, r) = hello_agent(&state, Some("00")).await;
+        assert_eq!(r, DENIED_SCOPE);
+        assert!(p.frame().await.is_none(), "closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_may_list_and_orchestrate_and_nothing_else() {
+        let state = test_state();
+        let (mut user, _) = hello(&state, PROTOCOL).await;
+        opened(user.req(spawn_msg("lead")).await);
+        let token = state.orchestra.get("lead").unwrap().token.unwrap();
+        assert_eq!(state.orchestra.key_for_token(&token).as_deref(), Some("lead"));
+
+        let (mut agent, r) = hello_agent(&state, Some(&token)).await;
+        assert!(matches!(r, Ok(ReplyBody::Hello { .. })), "{r:?}");
+        assert!(matches!(agent.req(ClientMsg::List).await, Ok(ReplyBody::List { .. })));
+        for msg in [
+            spawn_msg("other"),
+            ClientMsg::Attach { key: "lead".into(), cols: 80, rows: 24, responder: false, controller: false },
+            ClientMsg::Kill { key: "lead".into() },
+            ClientMsg::Shutdown,
+        ] {
+            assert_eq!(agent.req(msg).await, DENIED_SCOPE);
+        }
+        // Each orchestration message is in the wire format, and off for now.
+        let target = protocol::Target::try_from("helper".to_string()).unwrap();
+        let disabled = Ok(ReplyBody::Denied { reason: DenyReason::Disabled });
+        assert_eq!(agent.req(ClientMsg::AgentList).await, disabled);
+        assert_eq!(agent.req(ClientMsg::AgentStop { target, keep_worktree: false }).await, disabled);
+        assert_eq!(state.registry.live_count(), 1);
+
+        // The session ends: its token goes with it, for a new connection.
+        user.req(ClientMsg::Kill { key: "lead".into() }).await.unwrap();
+        assert!(state.orchestra.get("lead").is_none());
+        let (_, r) = hello_agent(&state, Some(&token)).await;
+        assert_eq!(r, DENIED_SCOPE);
+        state.registry.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_is_neither_may_list_or_shut_down() {
+        let state = test_state();
+        let (mut p, _) = hello_as(&state, PROTOCOL, "installer").await;
+        assert_eq!(p.req(spawn_msg("x")).await, DENIED_SCOPE);
+        assert!(matches!(p.req(ClientMsg::List).await, Ok(ReplyBody::List { .. })));
+        assert_eq!(p.req(ClientMsg::AgentList).await, DENIED_SCOPE);
+        assert_eq!(state.registry.live_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_dies_when_its_shell_exits() {
+        let state = test_state();
+        let (mut p, _) = hello(&state, PROTOCOL).await;
+        let (sid, _) = opened(p.req(spawn_msg("short")).await);
+        ready_shell(&mut p, sid).await;
+        let token = state.orchestra.get("short").unwrap().token.unwrap();
+        p.io.write_all(&Frame::Input { session: sid, bytes: b"exit\r\n".to_vec() }.encode()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.orchestra.key_for_token(&token).is_some() {
+            assert!(Instant::now() < deadline, "token still live after exit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.orchestra.get("short").is_some(), "the tombstone keeps its entry");
+        p.req(ClientMsg::Forget { key: "short".into() }).await.unwrap();
+        assert!(state.orchestra.get("short").is_none());
+    }
+
+    /// Each pane knows who it is and how to reach the daemon (plan-21 task 2).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pane_gets_its_identity() {
+        let state = test_state();
+        state.set_pipe(r"\\.\pipe\veal-test-identity");
+        let (mut p, _) = hello(&state, PROTOCOL).await;
+        let (sid, _) = opened(p.req(spawn_msg("whoami")).await);
+        ready_shell(&mut p, sid).await;
+        let token = state.orchestra.get("whoami").unwrap().token.unwrap();
+        let cmd = b"echo [%VEAL_SESSION%] [%VEAL_PIPE%] [%VEAL_TOKEN:~0,12%] [%VEAL_PANE%]\r\n";
+        p.io.write_all(&Frame::Input { session: sid, bytes: cmd.to_vec() }.encode()).await.unwrap();
+        let want = format!(r"[whoami] [\\.\pipe\veal-test-identity] [{}] [1]", &token[..12]);
+        p.until(&want).await;
+        // A second session has its own token.
+        opened(p.req(spawn_msg("second")).await);
+        assert_ne!(state.orchestra.get("second").unwrap().token.unwrap(), token);
+        state.registry.kill_all();
+    }
+
+    const K1: &str = "11111111-1111-4111-8111-111111111111";
+    const K2: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn target(s: &str) -> protocol::Target {
+        protocol::Target::try_from(s.to_string()).unwrap()
+    }
+
+    fn denied(reason: DenyReason) -> Result<ReplyBody, String> {
+        Ok(ReplyBody::Denied { reason })
+    }
+
+    /// A user with two shells, and an agent connection holding the first's token.
+    async fn two_panes(state: &Arc<State>) -> (Peer, Peer, u32) {
+        let (mut user, _) = hello(state, PROTOCOL).await;
+        let (s1, _) = opened(user.req(spawn_msg(K1)).await);
+        ready_shell(&mut user, s1).await;
+        opened(user.req(spawn_msg(K2)).await);
+        let token = state.orchestra.get(K1).unwrap().token.unwrap();
+        let (agent, r) = hello_agent(state, Some(&token)).await;
+        assert!(matches!(r, Ok(ReplyBody::Hello { .. })), "{r:?}");
+        (user, agent, s1)
+    }
+
+    async fn type_in(p: &mut Peer, session: u32, line: &str) {
+        let bytes = format!("{line}\r\n").into_bytes();
+        p.io.write_all(&Frame::Input { session, bytes }.encode()).await.unwrap();
+    }
+
+    fn read(key: &str) -> ClientMsg {
+        ClientMsg::PaneRead { target: target(key), lines: None, source: ReadSource::Screen }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_reads_its_own_pane_and_no_other() {
+        let state = test_state();
+        let (mut user, mut agent, s1) = two_panes(&state).await;
+        // `555` is in the output only, never in the typed line.
+        type_in(&mut user, s1, "set /a 500+55").await;
+        user.until("555").await;
+        match agent.req(read(K1)).await {
+            Ok(ReplyBody::Text { text }) => assert!(text.contains("500+55") && text.contains("\n555"), "{text:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(agent.req(read(K2)).await, denied(DenyReason::Scope));
+        assert_eq!(agent.req(read("33333333-3333-4333-8333-333333333333")).await, denied(DenyReason::NotFound));
+        assert_eq!(agent.req(read("helper")).await, denied(DenyReason::NotFound), "no child of that name");
+        assert!(matches!(user.req(read(K2)).await, Ok(ReplyBody::Text { .. })), "the user reads any pane");
+        state.registry.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wait_output_sees_only_new_output() {
+        let state = test_state();
+        let (mut user, mut agent, s1) = two_panes(&state).await;
+        let wait = |ms| ClientMsg::PaneWaitOutput { target: target(K1), regex: "^666$".into(), timeout_ms: ms };
+        type_in(&mut user, s1, "set /a 600+66").await;
+        user.until("666").await;
+        assert_eq!(agent.req(wait(300)).await, Ok(ReplyBody::Timeout { state: None, quiet: false }), "666 came before");
+        let id = agent.send(wait(10_000)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        type_in(&mut user, s1, "set /a 600+66").await;
+        assert_eq!(agent.reply(id).await, Ok(ReplyBody::Text { text: "666".into() }));
+        let bad = ClientMsg::PaneWaitOutput { target: target(K1), regex: "(".into(), timeout_ms: 5 };
+        assert!(agent.req(bad).await.unwrap_err().starts_with("bad pattern"));
+        let other = ClientMsg::PaneWaitOutput { target: target(K2), regex: "x".into(), timeout_ms: 5 };
+        assert_eq!(agent.req(other).await, denied(DenyReason::Scope));
+        state.registry.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pane_run_needs_the_setting_and_a_plain_shell() {
+        let state = test_state();
+        let (mut user, mut agent, s1) = two_panes(&state).await;
+        let run = |key: &str, cmd: &str| ClientMsg::PaneRun { target: target(key), command: cmd.into() };
+        assert_eq!(agent.req(run(K1, "set /a 300+33")).await, denied(DenyReason::Disabled), "off by default");
+        state.set_agents_may_start(true);
+        assert_eq!(agent.req(run(K1, "set /a 300+33")).await, Ok(ReplyBody::Ok));
+        user.until("333").await;
+        assert_eq!(agent.req(run(K2, "dir")).await, denied(DenyReason::Scope));
+        assert!(agent.req(run(K1, "dir\r\ndel x")).await.is_err(), "one line only");
+        state.registry.note_agent(s1, Some("claude".into()));
+        assert_eq!(agent.req(run(K1, "dir")).await, denied(DenyReason::Scope), "an agent is prompted, not run into");
         state.registry.kill_all();
     }
 

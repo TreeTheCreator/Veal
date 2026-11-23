@@ -55,6 +55,10 @@ if (!existsSync(nsi) || !readFileSync(nsi, "utf8").includes("veal-daemon.exe")) 
   console.error(`${nsi} does not install veal-daemon.exe; the installer would have no background service.`);
   process.exit(1);
 }
+if (!readFileSync(nsi, "utf8").includes("vl.exe")) {
+  console.error(`${nsi} does not install vl.exe; agents in panes would have no vl (plan-21).`);
+  process.exit(1);
+}
 
 if (!existsSync(sigPath)) {
   console.error(`${sigPath} is missing; the build did not sign the installer.`);

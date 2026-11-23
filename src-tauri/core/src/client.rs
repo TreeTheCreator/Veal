@@ -62,6 +62,19 @@ impl Client {
     /// Open the daemon's pipe, check who serves it, and say hello.
     #[cfg(windows)]
     pub async fn connect(name: &str, role: &str, build: &str, sink: Arc<dyn Sink>) -> io::Result<Client> {
+        Client::connect_as(name, role, None, build, sink).await
+    }
+
+    /// `connect`, with a pane's token for the `agent` role (plan-21). A
+    /// refused token is `PermissionDenied`.
+    #[cfg(windows)]
+    pub async fn connect_as(
+        name: &str,
+        role: &str,
+        token: Option<&str>,
+        build: &str,
+        sink: Arc<dyn Sink>,
+    ) -> io::Result<Client> {
         use tokio::net::windows::named_pipe::ClientOptions;
         const ERROR_PIPE_BUSY: i32 = 231;
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -75,11 +88,24 @@ impl Client {
             }
         };
         crate::pipe::check_server_owner(&pipe)?;
-        Client::over(pipe, role, build, sink).await
+        Client::over_as(pipe, role, token, build, sink).await
     }
 
     /// Say hello over any stream; `connect` and the tests use it.
     pub async fn over<S>(stream: S, role: &str, build: &str, sink: Arc<dyn Sink>) -> io::Result<Client>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        Client::over_as(stream, role, None, build, sink).await
+    }
+
+    pub async fn over_as<S>(
+        stream: S,
+        role: &str,
+        token: Option<&str>,
+        build: &str,
+        sink: Arc<dyn Sink>,
+    ) -> io::Result<Client>
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -162,11 +188,15 @@ impl Client {
             _close: close,
             daemon: DaemonInfo { protocol: 0, build: String::new(), sessions: 0 },
         };
-        let hello = ClientMsg::Hello { protocol: PROTOCOL, build: build.into(), role: role.into() };
+        let token = token.map(String::from);
+        let hello = ClientMsg::Hello { protocol: PROTOCOL, build: build.into(), role: role.into(), token };
         match client.request(hello).await {
             Ok(ReplyBody::Hello { protocol, build, sessions }) => {
                 client.daemon = DaemonInfo { protocol, build, sessions };
                 Ok(client)
+            }
+            Ok(ReplyBody::Denied { reason }) => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("denied: {reason:?}")))
             }
             Ok(other) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("hello got {other:?}"))),
             Err(e) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, e)),

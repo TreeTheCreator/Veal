@@ -4,7 +4,7 @@
     "beforeBuildCommand": "node scripts/build-daemon.mjs --release --sidecar && pnpm build"
   },
   "bundle": {
-    "externalBin": ["binaries/veal-daemon"],
+    "externalBin": ["binaries/veal-daemon", "binaries/vl"],
     "windows": {
       "nsis": {
         "installerHooks": "windows/hooks.nsh"

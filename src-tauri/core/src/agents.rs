@@ -353,6 +353,7 @@ mod tests {
                     rows: 24,
                     shell: Some(shell.into()),
                     env_overlay: None,
+                    path_front: None,
                 },
                 move |id| {
                     let _ = tx.send(id);
