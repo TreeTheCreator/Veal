@@ -22,7 +22,9 @@ vl drives other Veal panes from inside one. Run vl --skill for a guide.
   vl integration install|remove claude|codex
   vl hook <event>
 
-<kind> is claude, codex, aider, gemini, copilot, amp, goose or opencode.
+<kind> is any agent CLI: a program on PATH (claude, codex, kimi, ...) or a
+path to one. claude, codex and opencode report idle and working; others go
+quiet instead.
 MODE is bypass, accept-edits, plan or default; an agent may only pick one as
 strict as its own or stricter. <target> is the name of an agent this pane
 started, a session key, or . for this pane. --json prints the reply as JSON.

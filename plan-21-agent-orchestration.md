@@ -128,6 +128,15 @@ Tasks 4–11:
   free tier" reply instead of an answer, so the working stretch is short.
   Worth recording again after an upgrade. Line breaks without bracketed paste
   are still refused.
+- **Any CLI is a kind (2026-11-24).** `--kind` takes any program name on
+  the pane's PATH (letters, digits, `.`, `_`, `-`) or an absolute path; `vl`
+  makes a relative path absolute. The kind is the file name without its
+  extension, lower-cased. A kind not among the eight gets no permission flags
+  (it runs in its own default mode, reported as `default`). Detection can't
+  see it by process, so the daemon labels its pane with the kind until it
+  exits. A wait for `idle` on a kind with no screen rules settles once the
+  agent is `unknown` and quiet (5 s with no output) after the last prompt,
+  since such a kind can never read as idle.
 
 ## Goal
 

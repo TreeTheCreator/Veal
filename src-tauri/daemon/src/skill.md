@@ -23,7 +23,11 @@ read what they wrote, and stop them. The user sees every pane you start.
     vl agent list
     vl agent stop reviewer
 
-Kinds: claude, codex, aider, gemini, copilot, amp, goose, opencode.
+Kinds: any agent CLI on PATH (claude, codex, gemini, kimi, ...), or the full
+path to one if it isn't on PATH. Arguments for it go after `--`:
+`vl agent start k --kind kimi -- --some-flag`. Veal passes permission flags
+only to the kinds it knows (claude, codex, aider, gemini, copilot, amp,
+goose, opencode); any other starts in its own default mode.
 Names: a lowercase letter, then up to 31 of a-z 0-9 _ -.
 
 - `--worktree <branch>` gives the agent its own git worktree on that branch.
@@ -43,9 +47,11 @@ Read after the agent is done, not while it works:
 
     vl agent prompt helper "..." --wait && vl agent read helper --source recent
 
-Full state (idle, working, blocked) is known for claude and codex. For the
-other kinds `agent wait --until idle` times out with `state unknown (quiet)`;
-wait for text in their output instead:
+Full state (idle, working, blocked) is known for claude, codex and opencode.
+For any other kind, waiting for idle ends when the agent has printed nothing
+for 5 seconds after your prompt, and reports `unknown (quiet)`. An agent that
+thinks silently for longer can look done early, so if the answer looks cut
+short, wait for text in its output instead:
 
     vl pane wait-output helper "\$ $" --timeout 300000
 

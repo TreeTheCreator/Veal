@@ -179,6 +179,9 @@ impl State {
     /// The process in session `key` exited. Its pane stays, with the exit
     /// footer; its children are orphans from now on.
     pub(crate) fn session_ended(&self, key: &str, code: Option<i32>) {
+        if self.orchestra.get(key).and_then(|e| e.kind).is_some_and(|k| !agents::AGENTS.contains(&k.as_str())) {
+            self.label_custom(key, None);
+        }
         let orphans = self.orchestra.ended(key);
         self.broadcast(&DaemonMsg::Exit { key: key.to_string(), code });
         self.announce(key, None);
@@ -229,6 +232,14 @@ impl State {
         }
     }
 
+    /// Set the detected agent of a session whose kind detection can't see.
+    fn label_custom(&self, key: &str, kind: Option<String>) {
+        if let Some(id) = self.registry.id_for(key) {
+            self.registry.note_agent(id, kind.clone());
+        }
+        self.broadcast(&DaemonMsg::Agent { key: key.to_string(), agent: kind });
+    }
+
     fn set_state(&self, key: &str, state: AgentStateKind, quiet: bool) {
         let mut changed = false;
         self.orchestra.update(key, |e| {
@@ -247,12 +258,13 @@ impl State {
     /// Answer each wait on `key` its state now meets. A session that is gone
     /// or exited answers every wait.
     fn wake(&self, key: &str) {
-        let now = self.orchestra.get(key).map_or((AgentStateKind::Exited, false), |e| (e.state, e.quiet));
+        let e = self.orchestra.get(key);
+        let now = e.as_ref().map_or((AgentStateKind::Exited, false), |e| (e.state, e.quiet));
         let mut waits = self.orch.waits.lock().unwrap();
         let mut i = 0;
         while i < waits.len() {
             let w = &waits[i];
-            if w.key == key && (agent_state::meets(now.0, &w.until) || now.0 == AgentStateKind::Exited) {
+            if w.key == key && e.as_ref().is_none_or(|e| settled(e, &w.until)) {
                 let _ = waits.swap_remove(i).tx.send(now);
             } else {
                 i += 1;
@@ -302,6 +314,10 @@ impl State {
                 x.prompted = prompted;
             });
             self.set_state(&key, state, quiet);
+            // A quiet agent that never echoed the prompt: its waits can settle now.
+            if e.prompted.is_some() && prompted.is_none() {
+                self.wake(&key);
+            }
         }
     }
 
@@ -334,9 +350,7 @@ impl State {
         if parent.as_deref().and_then(|k| self.orchestra.get(k)).is_some_and(|e| e.depth >= 1) {
             return deny(DenyReason::Depth);
         }
-        if !agents::AGENTS.contains(&r.kind.as_str()) {
-            return Err(format!("unknown kind {:?}; one of {}", r.kind, agents::AGENTS.join(", ")));
-        }
+        let (program, kind) = program_kind(&r.kind)?;
         if let Some(a) = r.args.iter().flatten().find(|a| bad_arg(a)) {
             return Err(format!("argument {a:?} has a character agents' launchers would read as cmd syntax"));
         }
@@ -356,7 +370,7 @@ impl State {
             (Some(m), _) => m,
             (None, own) => own.unwrap_or(Level::Default),
         };
-        let (mode, flags) = perms::flags_for(&r.kind, want);
+        let (mode, flags) = perms::flags_for(&kind, want);
 
         let launch = parent.as_deref().and_then(|k| self.orch.launch.lock().unwrap().get(k).cloned()).unwrap_or_else(Launch::plain);
         let mut cwd = r.cwd.clone().unwrap_or_else(|| launch.cwd.clone());
@@ -382,7 +396,7 @@ impl State {
             cwd: cwd.clone(),
             cols: launch.cols,
             rows: launch.rows,
-            shell: Some(r.kind.clone()),
+            shell: Some(program),
             env_overlay: launch.env.clone(),
             path_front: self.tools.clone(),
             args: Some(args),
@@ -395,7 +409,7 @@ impl State {
             }
         };
         let setup = {
-            let (parent, name, kind, wt) = (parent.clone(), r.name.clone(), r.kind.clone(), wt.clone());
+            let (parent, name, kind, wt) = (parent.clone(), r.name.clone(), kind.clone(), wt.clone());
             move |e: &mut Entry| {
                 e.parent = parent;
                 e.name = Some(name);
@@ -419,10 +433,16 @@ impl State {
             return if self.registry.live_count() >= MAX_SESSIONS { deny(DenyReason::Cap) } else { Err(e) };
         }
         self.remember_launch(&key, Launch { cwd, ..launch });
+        // Detection knows only the built-in kinds by their process; any other
+        // agent is named from what it was started as, so its pane is labelled
+        // and the close guard counts it.
+        if !agents::AGENTS.contains(&kind.as_str()) {
+            self.label_custom(&key, Some(kind.clone()));
+        }
         // The row first, so the window knows the parent when the session shows up.
         self.announce(&key, r.split);
         self.broadcast(&DaemonMsg::SessionAdded { key: key.clone() });
-        vlog!("[daemon] {} started {} ({}, {:?})", caller_id(caller), r.name, r.kind, mode);
+        vlog!("[daemon] {} started {} ({}, {:?})", caller_id(caller), r.name, kind, mode);
         Ok(ReplyBody::AgentStarted { key, mode, flags, worktree: wt.map(|w| w.path.to_string_lossy().into_owned()) })
     }
 
@@ -492,7 +512,7 @@ impl State {
         if until.is_empty() {
             return done(Err("wait until what? name at least one state".into()));
         }
-        if agent_state::meets(e.state, &until) || e.state == AgentStateKind::Exited {
+        if settled(&e, &until) {
             return done(Ok(ReplyBody::AgentState { state: e.state, quiet: e.quiet }));
         }
         let (tx, rx) = oneshot::channel();
@@ -632,6 +652,53 @@ impl State {
     }
 }
 
+/// What `--kind` names: `(program to run, kind)`. A bare name is looked up
+/// on the pane's PATH when it starts; a path must be absolute. The kind is
+/// the program's name without its extension, lower-cased, so `kimi.exe` and
+/// `C:\tools\Kimi.cmd` are both `kimi`.
+pub(crate) fn program_kind(given: &str) -> Result<(String, String), String> {
+    let given = given.trim();
+    let path = Path::new(given);
+    if given.contains(['\\', '/']) {
+        if !path.is_absolute() {
+            return Err(format!("{given}: give a program name on PATH or an absolute path"));
+        }
+        if !path.is_file() {
+            return Err(format!("{given}: not found"));
+        }
+    } else if given.is_empty()
+        || given.len() > 64
+        || given.starts_with(['-', '.'])
+        || !given.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        return Err(format!("{given:?} is not a program name; letters, digits, '.', '_' and '-' only"));
+    }
+    if bad_arg(given) {
+        return Err(format!("{given:?} has a character agents' launchers would read as cmd syntax"));
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let kind = match path.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+        Some(e) if ["exe", "cmd", "bat", "com", "ps1"].contains(&e.as_str()) => stem,
+        _ => path.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(),
+    };
+    Ok((given.to_string(), kind))
+}
+
+/// Whether a wait for `until` is over. An exited agent answers every wait.
+/// A kind Veal has no screen rules for never reads as idle, so a wait for
+/// idle settles when it goes quiet after the last prompt instead.
+fn settled(e: &Entry, until: &[AgentStateKind]) -> bool {
+    if agent_state::meets(e.state, until) || e.state == AgentStateKind::Exited {
+        return true;
+    }
+    until.contains(&AgentStateKind::Idle)
+        && e.state == AgentStateKind::Unknown
+        && e.quiet
+        && e.prompted.is_none()
+        && e.hook.is_none()
+        && e.kind.as_deref().is_some_and(|k| !screens::has_table(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,6 +711,39 @@ mod tests {
         for good in ["--model", "opus", "C:\\work\\x", "a b", "--flag=1"] {
             assert!(!bad_arg(good), "{good:?}");
         }
+    }
+
+    #[test]
+    fn any_program_can_be_a_kind() {
+        let ok = |g: &str| program_kind(g).unwrap();
+        assert_eq!(ok("claude"), ("claude".into(), "claude".into()));
+        assert_eq!(ok("kimi"), ("kimi".into(), "kimi".into()));
+        assert_eq!(ok("Kimi.exe"), ("Kimi.exe".into(), "kimi".into()));
+        assert_eq!(ok("my-agent.v2"), ("my-agent.v2".into(), "my-agent.v2".into()));
+        let exe = std::env::current_exe().unwrap();
+        let (prog, kind) = ok(&exe.to_string_lossy());
+        assert_eq!(prog, exe.to_string_lossy());
+        assert_eq!(kind, exe.file_stem().unwrap().to_string_lossy().to_lowercase());
+        for bad in ["", "-x", ".hidden", "a b", "a&b", r"bin\kimi.exe", "./kimi", r"C:\no\such\kimi.exe"] {
+            assert!(program_kind(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_kind_without_rules_settles_idle_when_quiet() {
+        let mut e = Entry { kind: Some("kimi".into()), state: AgentStateKind::Unknown, quiet: true, ..Entry::new(String::new()) };
+        assert!(settled(&e, &[AgentStateKind::Idle]));
+        assert!(!settled(&e, &[AgentStateKind::Blocked]), "only idle");
+        e.prompted = Some((0, Instant::now()));
+        assert!(!settled(&e, &[AgentStateKind::Idle]), "not straight after a prompt");
+        e.prompted = None;
+        e.quiet = false;
+        assert!(!settled(&e, &[AgentStateKind::Idle]));
+        // A kind with rules still has to say idle.
+        let c = Entry { kind: Some("claude".into()), state: AgentStateKind::Unknown, quiet: true, ..Entry::new(String::new()) };
+        assert!(!settled(&c, &[AgentStateKind::Idle]));
+        let gone = Entry { kind: Some("claude".into()), state: AgentStateKind::Exited, ..Entry::new(String::new()) };
+        assert!(settled(&gone, &[AgentStateKind::Idle]));
     }
 
     #[test]

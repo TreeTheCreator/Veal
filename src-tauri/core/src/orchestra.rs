@@ -63,7 +63,7 @@ pub struct Worktree {
 }
 
 impl Entry {
-    fn new(token: String) -> Entry {
+    pub fn new(token: String) -> Entry {
         Entry {
             token: Some(token),
             parent: None,

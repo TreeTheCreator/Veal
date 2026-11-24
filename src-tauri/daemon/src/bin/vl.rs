@@ -69,11 +69,17 @@ fn with_cwd(msg: ClientMsg) -> Result<ClientMsg, String> {
     let here = std::env::current_dir().map_err(|e| format!("this folder: {e}"))?;
     let dir = match cwd {
         Some(c) => here.join(c),
-        None => here,
+        None => here.clone(),
     };
-    let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // Not the `\\?\` form: shells and agents print it oddly.
-    let dir = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let full = |p: PathBuf| {
+        std::fs::canonicalize(&p)
+            .map(|c| c.to_string_lossy().trim_start_matches(r"\\?\").to_string())
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let dir = full(dir)?;
+    // A program given by a relative path is found from here, not the daemon.
+    let kind = if kind.contains(['\\', '/']) && !std::path::Path::new(&kind).is_absolute() { full(here.join(&kind))? } else { kind };
     Ok(ClientMsg::AgentStart { name, kind, cwd: Some(dir), worktree, args, split, permission_mode })
 }
 

@@ -1271,7 +1271,7 @@ mod tests {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = "@echo off\r\necho FAKE-AGENT [%*]\r\n:loop\r\nset \"line=\"\r\nset /p \"line=fake> \"\r\nif \"%line%\"==\"quit\" exit /b 7\r\necho got [%line%]\r\ngoto loop\r\n";
-        for kind in ["claude", "codex"] {
+        for kind in ["claude", "codex", "kimi"] {
             std::fs::write(bin.join(format!("{kind}.cmd")), script).unwrap();
         }
         Fake { dir }
@@ -1376,7 +1376,8 @@ mod tests {
         let (mut user, mut agent) = lead(&state, &f, &f.dir).await;
         assert_eq!(agent.req(start("helper", "claude")).await, denied(DenyReason::Disabled), "off by default");
         state.set_agents_may_start(true);
-        assert!(agent.req(start("helper", "nope")).await.unwrap_err().contains("unknown kind"));
+        assert!(agent.req(start("helper", "nope")).await.unwrap_err().contains("not on PATH"));
+        assert!(agent.req(start("helper", "a&b")).await.unwrap_err().contains("program name"));
 
         let (key, mode, flags, worktree) = started(agent.req(start("helper", "claude")).await);
         assert!(protocol::is_uuid(&key));
@@ -1536,6 +1537,37 @@ mod tests {
         };
         assert!(agent.req(bad).await.unwrap_err().contains("cmd syntax"));
         state.registry.kill_all();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn any_cli_can_be_started_and_waited_on() {
+        use protocol::AgentStateKind::{Idle, Unknown};
+        let state = test_state();
+        let f = fake("custom");
+        let (_user, mut agent) = lead(&state, &f, &f.dir).await;
+        state.set_agents_may_start(true);
+        let (key, mode, flags, _) = started(agent.req(start("helper", "kimi")).await);
+        assert_eq!((mode, flags), (protocol::Level::Default, vec![]), "no flags for a kind Veal doesn't know");
+        assert_eq!(state.orchestra.get(&key).unwrap().kind.as_deref(), Some("kimi"));
+        assert_eq!(state.registry.agent_for(&key).as_deref(), Some("kimi"), "labelled though detection can't see it");
+        screen_until(&mut agent, "helper", "fake>").await;
+
+        assert_eq!(agent.req(prompt("helper", "hi", true)).await, Ok(ReplyBody::Ok));
+        let wait = ClientMsg::AgentWait { target: target("helper"), until: vec![Idle], timeout_ms: 20_000 };
+        let t = std::time::Instant::now();
+        assert_eq!(agent.req(wait).await, Ok(ReplyBody::AgentState { state: Unknown, quiet: true }));
+        assert!(t.elapsed() >= Duration::from_secs(4), "settles on quiet, not at once: {:?}", t.elapsed());
+        screen_until(&mut agent, "helper", "got [hi]").await;
+
+        assert_eq!(agent.req(prompt("helper", "quit", true)).await, Ok(ReplyBody::Ok));
+        for _ in 0..100 {
+            if state.registry.agent_for(&key).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(state.registry.agent_for(&key), None, "label cleared when it exits");
     }
 
     #[cfg(windows)]
