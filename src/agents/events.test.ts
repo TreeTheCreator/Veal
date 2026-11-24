@@ -13,7 +13,6 @@ vi.mock("../pty", () => ({
 const { placeSession, labelFor } = await import("./events");
 const { useAgents } = await import("./store");
 const { useLayout } = await import("../layout/store");
-const { setPaneCols } = await import("../layout/cols");
 const { useUi } = await import("../ui");
 const { PANE_CAP, panes } = await import("../layout/tree");
 import type { LayoutNode } from "../layout/tree";
@@ -41,7 +40,7 @@ const child = (over = {}) => ({
 
 beforeEach(() => {
   useLayout.setState({ tree: null, focused: null, nextId: 1, agents: new Map() });
-  useAgents.setState({ byKey: new Map(), splits: new Map(), parentLabels: new Map() });
+  useAgents.setState({ byKey: new Map(), parentLabels: new Map() });
   useUi.setState({ toast: null });
   listSessions.mockResolvedValue([
     { key: "p1", cwd: A, exited: false, code: null },
@@ -67,40 +66,38 @@ function twoPanes() {
 }
 
 describe("placing a pane for a session an agent started (plan-21 section 7)", () => {
-  it("splits right beside the parent, without taking focus, and says who started it", async () => {
+  it("adds a balanced pane, without taking focus, and says who started it", async () => {
     twoPanes();
     useLayout.getState().setAgent(1, "claude");
-    setPaneCols(1, 200);
-    useAgents.getState().set(child(), null, "claude");
+    useAgents.getState().set(child(), "claude");
     await placeSession("c1");
     const s = useLayout.getState();
-    expect(shape(s.tree)).toEqual(["row", "p1", "c1", "p2"]);
+    expect(shape(s.tree)).toEqual(["row", ["col", "p1", "c1"], "p2"]);
     expect(s.focused).toBe(2);
     expect(panes(s.tree).find((p) => p.session === "c1")?.cwd).toBe("C:\\wt\\helper");
     expect(useUi.getState().toast).toBe("claude started helper (codex)");
   });
 
-  it("splits down when right would be too narrow, or when asked", async () => {
-    twoPanes();
-    setPaneCols(1, 90);
-    useAgents.getState().set(child(), null);
-    await placeSession("c1");
-    expect(shape(useLayout.getState().tree)).toEqual(["row", ["col", "p1", "c1"], "p2"]);
-
-    twoPanes();
-    setPaneCols(1, 300);
-    useAgents.setState({ byKey: new Map(), splits: new Map(), parentLabels: new Map() });
-    useAgents.getState().set(child(), "down");
-    await placeSession("c1");
-    expect(shape(useLayout.getState().tree)).toEqual(["row", ["col", "p1", "c1"], "p2"]);
+  it("keeps the sides even as one agent starts three (2|2, not 3|1)", async () => {
+    useLayout.setState({ tree: { type: "pane", id: 1, cwd: A, session: "p1" }, focused: 1, nextId: 2 });
+    const keys = ["c1", "c2", "c3"];
+    listSessions.mockResolvedValue([
+      { key: "p1", cwd: A, exited: false, code: null },
+      ...keys.map((key) => ({ key, cwd: A, exited: false, code: null })),
+    ]);
+    for (const key of keys) {
+      useAgents.getState().set(child({ key, name: key }), "claude");
+      await placeSession(key);
+    }
+    expect(shape(useLayout.getState().tree)).toEqual(["row", ["col", "p1", "c2"], ["col", "c1", "c3"]]);
+    expect(useLayout.getState().focused).toBe(1);
   });
 
-  it("splits the focused pane when the parent has none", async () => {
+  it("places a session whose parent has no pane like any new pane", async () => {
     twoPanes();
-    setPaneCols(2, 200);
-    useAgents.getState().set(child({ parent: null, parent_ended: "lead" }), null);
+    useAgents.getState().set(child({ parent: null, parent_ended: "lead" }));
     await placeSession("c1");
-    expect(shape(useLayout.getState().tree)).toEqual(["row", "p1", "p2", "c1"]);
+    expect(shape(useLayout.getState().tree)).toEqual(["row", ["col", "p1", "c1"], "p2"]);
   });
 
   it("leaves a session the window already shows, or one that exited, alone", async () => {
@@ -115,7 +112,7 @@ describe("placing a pane for a session an agent started (plan-21 section 7)", ()
 
   it("adds no pane at the cap, and says so", async () => {
     for (let i = 0; i < PANE_CAP; i++) useLayout.getState().addPane(A);
-    useAgents.getState().set(child(), null);
+    useAgents.getState().set(child());
     await placeSession("c1");
     expect(panes(useLayout.getState().tree)).toHaveLength(PANE_CAP);
     expect(useUi.getState().toast).toMatch(/cap/);

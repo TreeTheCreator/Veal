@@ -12,7 +12,6 @@ import { createResizeScheduler } from "../resize";
 import type { PaneNode } from "../layout/tree";
 import { basename, tilde } from "../paths";
 import { useLayout } from "../layout/store";
-import { dropPaneCols, setPaneCols } from "../layout/cols";
 import { badgeText, useAgents } from "../agents/store";
 import { labelFor } from "../agents/events";
 import { panes } from "../layout/tree";
@@ -145,7 +144,6 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
 
     fit.fit();
     const cols = term.cols || DEFAULT_COLS;
-    setPaneCols(id, cols);
     const rows = term.rows || DEFAULT_ROWS;
 
     let session: PtySession | null = null;
@@ -188,7 +186,6 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     const observer = new ResizeObserver(() => {
       if (disposed) return;
       fit.fit();
-      setPaneCols(id, term.cols);
       resizer.schedule({ cols: term.cols, rows: term.rows });
     });
     observer.observe(host);
@@ -244,7 +241,6 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
       disposed = true;
       offLost();
       observer.disconnect();
-      dropPaneCols(id);
       resizer.cancel();
       disposables.forEach((d) => d());
       // Only detaches: the shell ends when the pane leaves the layout (sessions.ts).

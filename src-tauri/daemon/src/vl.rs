@@ -8,7 +8,7 @@ pub const USAGE: &str = "\
 vl drives other Veal panes from inside one. Run vl --skill for a guide.
 
   vl agent start <name> --kind <kind> [--cwd DIR] [--worktree BRANCH]
-                 [--split right|down] [--permission-mode MODE] [-- ARGS...]
+                 [--permission-mode MODE] [-- ARGS...]
   vl agent prompt <name> <text...> [--wait] [--timeout ms] [--no-submit]
   vl agent wait <name> --until idle,blocked [--timeout ms]
   vl agent read <name> [--lines N] [--source screen|recent]
@@ -154,6 +154,8 @@ pub fn parse(args: &[String], me: Option<&str>) -> Result<Parsed, String> {
             }
             let name = Name::try_from(words[2].clone())?;
             let kind = flag("--kind").ok_or("agent start needs --kind")?.to_string();
+            // No longer in the usage: the window keeps its grid balanced and
+            // ignores it. Still parsed, so older commands keep working.
             let split = match flag("--split") {
                 None => None,
                 Some("right") => Some(Split::Right),

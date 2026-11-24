@@ -7,8 +7,6 @@ import {
   panes,
   remove,
   setWeights,
-  splitBeside,
-  type Dir,
   type LayoutNode,
   type PaneNode,
   type Path,
@@ -23,12 +21,12 @@ interface LayoutState {
   /** Returns the new pane's id, or null when the soft cap is reached. */
   addPane(cwd: string): number | null;
   /**
-   * A pane for a session that is already running, split beside the pane of
-   * `besideSession` (or the focused one). Focus stays where it was (plan-21
-   * section 7). Returns the pane's id: an existing one if the session has a
-   * pane already, null at the cap.
+   * A pane for a session that is already running, placed like any new pane
+   * and under `afterSession`'s pane when that keeps the grid balanced. Focus
+   * stays where it was (plan-21 section 7). Returns the pane's id: an
+   * existing one if the session has a pane already, null at the cap.
    */
-  addSessionPane(session: string, cwd: string, besideSession: string | null, dir: Dir): number | null;
+  addSessionPane(session: string, cwd: string, afterSession: string | null): number | null;
   closePane(id: number): void;
   /** Close the pane showing `session`, if any. */
   closeSession(session: string): void;
@@ -52,16 +50,15 @@ export const useLayout = create<LayoutState>((set, get) => ({
     return nextId;
   },
 
-  addSessionPane(session, cwd, besideSession, dir) {
+  addSessionPane(session, cwd, afterSession) {
     const { tree, nextId, focused } = get();
     const leaves = panes(tree);
     const have = leaves.find((p) => p.session === session);
     if (have) return have.id;
     if (leaves.length >= PANE_CAP) return null;
     const pane: PaneNode = { type: "pane", id: nextId, cwd, session };
-    const target = leaves.find((p) => p.session === besideSession)?.id ?? focused;
-    const next = target === null ? insert(tree, pane) : splitBeside(tree, target, pane, dir);
-    set({ tree: next, focused: focused ?? nextId, nextId: nextId + 1 });
+    const after = leaves.find((p) => p.session === afterSession)?.id;
+    set({ tree: insert(tree, pane, after), focused: focused ?? nextId, nextId: nextId + 1 });
     return nextId;
   },
 

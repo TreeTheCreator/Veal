@@ -39,65 +39,44 @@ function split(dir: Dir, children: LayoutNode[], weights = children.map(() => 1)
   return { type: "split", dir, weights, children };
 }
 
-// Where the next pane goes: fill the root row to 2, then split the root child
-// with the fewest panes into a column. Four panes end up as (1/3) | (2/4).
-// A root that is not a row — `remove` collapsed the row onto its last
-// column — is wrapped in one first (plan-13), so the grid comes back rather
-// than every later pane stacking into that column.
-export function insert(root: LayoutNode | null, p: PaneNode): LayoutNode {
+// Where the next pane goes: fill the root row to 2 columns, then add to the
+// column with the fewest panes, so the sides never differ by more than one.
+// Four panes end up as (1/3) | (2/4). Every split comes out evenly weighted,
+// so each new pane leaves the grid balanced (plan-21). A root that is not a
+// row — `remove` collapsed the row onto its last column — is wrapped in one
+// first (plan-13), so the grid comes back rather than every later pane
+// stacking into that column.
+//
+// `after`: a pane to sit just below, if its column is one of the emptiest (an
+// agent's child goes under its parent when that keeps the balance).
+export function insert(root: LayoutNode | null, p: PaneNode, after?: number): LayoutNode {
   if (!root) return p;
-  if (root.type !== "split" || root.dir !== "row") return split("row", [root, p]);
-  if (root.children.length < 2) {
-    return { ...root, children: [...root.children, p], weights: [...root.weights, 1] };
-  }
-  let idx = 0;
-  let best = Infinity;
-  root.children.forEach((c, i) => {
-    const n = panes(c).length;
-    if (n < best) {
-      best = n;
-      idx = i;
-    }
-  });
+  if (root.type !== "split" || root.dir !== "row") return even(split("row", [root, p]));
+  if (root.children.length < 2) return even(split("row", [...root.children, p]));
+  const holds = (c: LayoutNode) => after !== undefined && panes(c).some((x) => x.id === after);
+  const counts = root.children.map((c) => panes(c).length);
+  const fewest = Math.min(...counts);
+  const home = root.children.findIndex(holds);
+  const idx = home >= 0 && counts[home] === fewest ? home : counts.indexOf(fewest);
   const target = root.children[idx];
-  const replaced: LayoutNode =
-    target.type === "split"
-      ? { ...target, children: [...target.children, p], weights: [...target.weights, 1] }
-      : split("col", [target, p]);
+  let column: LayoutNode;
+  if (target.type === "split" && target.dir === "col") {
+    const kids = target.children.slice();
+    const at = kids.findIndex(holds);
+    kids.splice(at >= 0 ? at + 1 : kids.length, 0, p);
+    column = split("col", kids);
+  } else {
+    column = split("col", [target, p]);
+  }
   const children = root.children.slice();
-  children[idx] = replaced;
-  return { ...root, children };
+  children[idx] = column;
+  return even(split("row", children));
 }
 
-/**
- * Put `p` next to the pane `targetId` (plan-21 section 7): to its right for
- * `row`, below it for `col`. Inside a split of that direction it joins as the
- * next sibling and shares the target's weight; otherwise the target becomes
- * a two-pane split. No such pane: `insert` places it.
- */
-export function splitBeside(root: LayoutNode | null, targetId: number, p: PaneNode, dir: Dir): LayoutNode {
-  if (!root) return p;
-  const go = (node: LayoutNode): LayoutNode => {
-    if (node.type === "pane") return node.id === targetId ? split(dir, [node, p]) : node;
-    const at = node.children.findIndex((c) => c.type === "pane" && c.id === targetId);
-    if (at >= 0 && node.dir === dir) {
-      const children = node.children.slice();
-      children.splice(at + 1, 0, p);
-      const weights = node.weights.slice();
-      const half = weights[at] / 2;
-      weights.splice(at, 1, half, half);
-      return { ...node, children, weights };
-    }
-    let changed = false;
-    const children = node.children.map((c) => {
-      const r = go(c);
-      if (r !== c) changed = true;
-      return r;
-    });
-    return changed ? { ...node, children } : node;
-  };
-  const next = go(root);
-  return next === root ? insert(root, p) : next;
+/** Every split's children weighted alike. Panes are shared as they are. */
+export function even(node: LayoutNode): LayoutNode {
+  if (node.type === "pane") return node;
+  return split(node.dir, node.children.map(even));
 }
 
 // Drop the leaf and its weight; a split left with one child collapses to that

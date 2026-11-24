@@ -34,27 +34,23 @@ export const LEVEL_LABEL: Record<Level, string> = {
 
 interface AgentsState {
   byKey: Map<string, AgentInfo>;
-  /** The split each agent asked for, from its first row. */
-  splits: Map<string, Split | null>;
   /** What the parent was called while it ran: the badge keeps it after. */
   parentLabels: Map<string, string>;
-  set(info: AgentInfo, split?: Split | null, parentLabel?: string): void;
+  set(info: AgentInfo, parentLabel?: string): void;
   seed(rows: AgentInfo[]): void;
   forget(key: string): void;
 }
 
 export const useAgents = create<AgentsState>((set, get) => ({
   byKey: new Map(),
-  splits: new Map(),
   parentLabels: new Map(),
 
-  set(info, split, parentLabel) {
+  set(info, parentLabel) {
     const s = get();
     const byKey = new Map(s.byKey).set(info.key, info);
-    const splits = split !== undefined && !s.splits.has(info.key) ? new Map(s.splits).set(info.key, split) : s.splits;
     const parentLabels =
       parentLabel && !s.parentLabels.has(info.key) ? new Map(s.parentLabels).set(info.key, parentLabel) : s.parentLabels;
-    set({ byKey, splits, parentLabels });
+    set({ byKey, parentLabels });
   },
 
   seed(rows) {
@@ -92,22 +88,6 @@ export function startedToast(info: AgentInfo, parentLabel: string | undefined): 
 }
 
 const isKey = (s: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
-
-/** A pane under this many columns is too narrow to work in. */
-export const MIN_COLS = 60;
-
-/**
- * Which way a child's pane splits from its parent's (plan-21 section 7): as
- * asked, else right, unless that leaves either side under `MIN_COLS`.
- * `parentCols` is the parent pane's width now, if known.
- */
-export function splitDir(parentCols: number | undefined, asked: Split | null | undefined): "row" | "col" {
-  if (asked === "down") return "col";
-  if (asked === "right") return "row";
-  if (parentCols === undefined) return "row";
-  // The divider takes about a column.
-  return Math.floor((parentCols - 1) / 2) < MIN_COLS ? "col" : "row";
-}
 
 /** What removing a worktree costs, in words. */
 export function removalCost(w: WorktreeInfo): string {

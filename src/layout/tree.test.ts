@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { insert, panes, remove, setWeights, splitBeside, type LayoutNode, type PaneNode } from "./tree";
+import { insert, panes, remove, setWeights, type LayoutNode, type PaneNode } from "./tree";
 
 const pane = (id: number): PaneNode => ({ type: "pane", id, cwd: "C:\\veal", session: `k${id}` });
 
@@ -85,28 +85,44 @@ describe("setWeights", () => {
   });
 });
 
-describe("splitBeside (plan-21 section 7)", () => {
-  it("turns a lone pane into a split of the asked direction", () => {
-    expect(shape(splitBeside(pane(1), 1, pane(2), "row"))).toEqual(["row", 1, 2]);
-    expect(shape(splitBeside(pane(1), 1, pane(2), "col"))).toEqual(["col", 1, 2]);
+describe("insert keeps the grid balanced (plan-21)", () => {
+  const weights = (n: LayoutNode): unknown => (n.type === "pane" ? 1 : [n.weights, ...n.children.map(weights)]);
+
+  it("evens out every divider when a pane comes", () => {
+    let t: LayoutNode | null = setWeights(four(), [], 0, 1.7);
+    t = setWeights(t, [1], 0, 0.3);
+    t = insert(t, pane(5));
+    expect(weights(t!)).toEqual([[1, 1], [[1, 1, 1], 1, 1, 1], [[1, 1], 1, 1]]);
   });
 
-  it("joins a split of the same direction right after the target, halving its weight", () => {
-    const t = insert(pane(1), pane(2));
-    const r = splitBeside(t, 1, pane(3), "row");
-    expect(shape(r)).toEqual(["row", 1, 3, 2]);
-    expect(r.type === "split" && r.weights).toEqual([0.5, 0.5, 1]);
+  it("never lets the sides differ by more than one, up to the cap", () => {
+    let t: LayoutNode | null = null;
+    for (let i = 1; i <= 6; i++) {
+      t = insert(t, pane(i), 1);
+      if (t.type === "split") {
+        const n = t.children.map((c) => panes(c).length);
+        expect(Math.max(...n) - Math.min(...n)).toBeLessThanOrEqual(1);
+      }
+    }
+    expect(shape(t)).toEqual(["row", ["col", 1, 5, 3], ["col", 2, 4, 6]]);
   });
 
-  it("nests across directions and leaves the rest shared", () => {
-    const t = four();
-    const r = splitBeside(t, 2, pane(5), "row");
-    expect(shape(r)).toEqual(["row", ["col", 1, 3], ["col", ["row", 2, 5], 4]]);
-    expect((r as { children: LayoutNode[] }).children[0]).toBe((t as { children: LayoutNode[] }).children[0]);
+  it("puts a pane under `after` when its side is one of the emptiest", () => {
+    // Three agents started by pane 1: 2|2, not 3|1.
+    let t: LayoutNode = insert(pane(1), pane(2), 1);
+    expect(shape(t)).toEqual(["row", 1, 2]);
+    t = insert(t, pane(3), 1);
+    expect(shape(t)).toEqual(["row", ["col", 1, 3], 2]);
+    t = insert(t, pane(4), 1);
+    expect(shape(t)).toEqual(["row", ["col", 1, 3], ["col", 2, 4]]);
+    // Under its parent inside a column, not at the end.
+    t = insert(t, pane(5), 1);
+    expect(shape(t)).toEqual(["row", ["col", 1, 5, 3], ["col", 2, 4]]);
+    t = insert(t, pane(6), 2);
+    expect(shape(t)).toEqual(["row", ["col", 1, 5, 3], ["col", 2, 6, 4]]);
   });
 
-  it("falls back to insert for an unknown target, and starts a tree", () => {
-    expect(shape(splitBeside(insert(pane(1), pane(2)), 99, pane(3), "row"))).toEqual(["row", ["col", 1, 3], 2]);
-    expect(shape(splitBeside(null, 1, pane(1), "row"))).toBe(1);
+  it("ignores an unknown `after`", () => {
+    expect(shape(insert(four(), pane(5), 99))).toEqual(["row", ["col", 1, 3, 5], ["col", 2, 4]]);
   });
 });

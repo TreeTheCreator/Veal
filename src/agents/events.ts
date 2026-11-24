@@ -1,13 +1,13 @@
 // The daemon's orchestration events, wired into the page (plan-21 task 8): an
-// agent's row updates its badge, a session an agent started gets a pane split
-// beside its parent's, and a session an agent stopped loses its pane.
-import { paneCols } from "../layout/cols";
+// agent's row updates its badge, a session an agent started gets a pane (the
+// grid stays balanced, the child under its parent where that fits), and a
+// session an agent stopped loses its pane.
 import { useLayout } from "../layout/store";
 import { panes } from "../layout/tree";
 import { listAgents, listSessions, onAgentState, onSessionAdded, onSessionRemoved, setAgentsMayStart } from "../pty";
 import { useSettings } from "../settings/store";
 import { useUi } from "../ui";
-import { splitDir, startedToast, useAgents } from "./store";
+import { startedToast, useAgents } from "./store";
 
 /**
  * What to call the agent in a session, for a badge or a toast: the name it
@@ -25,17 +25,15 @@ export function labelFor(sessionKey: string): string | undefined {
 
 const hasPane = (key: string) => panes(useLayout.getState().tree).some((p) => p.session === key);
 
-/** A live session with no pane: add one beside its parent's, without focus. */
+/** A live session with no pane: add one, near its parent's, without focus. */
 export async function placeSession(key: string): Promise<void> {
   // The window's own panes are in the layout before their shells start.
   if (hasPane(key)) return;
   const s = (await listSessions()).find((x) => x.key === key);
   if (!s || s.exited || hasPane(key)) return;
-  const { byKey, splits, parentLabels } = useAgents.getState();
+  const { byKey, parentLabels } = useAgents.getState();
   const info = byKey.get(key);
-  const parentPane = info?.parent ? panes(useLayout.getState().tree).find((p) => p.session === info.parent) : undefined;
-  const dir = splitDir(parentPane ? paneCols(parentPane.id) : undefined, splits.get(key));
-  const id = useLayout.getState().addSessionPane(key, s.cwd, info?.parent ?? null, dir);
+  const id = useLayout.getState().addSessionPane(key, s.cwd, info?.parent ?? null);
   const { showToast } = useUi.getState();
   if (id === null) {
     showToast(`Pane cap reached: ${info?.name ?? "a session"} runs without a pane`);
@@ -50,8 +48,9 @@ let started = false;
 export function startAgentEvents(): void {
   if (started) return;
   started = true;
-  void onAgentState((info, split) => {
-    useAgents.getState().set(info, split, info.parent ? labelFor(info.parent) : undefined);
+  // `vl agent start --split` still arrives; the balanced grid decides instead.
+  void onAgentState((info) => {
+    useAgents.getState().set(info, info.parent ? labelFor(info.parent) : undefined);
   });
   void onSessionAdded((key) => {
     placeSession(key).catch((e) => console.warn("place session", e));

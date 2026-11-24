@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { badgeText, MIN_COLS, removalCost, splitDir, startedToast, useAgents, type AgentInfo } from "./store";
+import { badgeText, removalCost, startedToast, useAgents, type AgentInfo } from "./store";
 
 const KEY = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
@@ -17,7 +17,7 @@ const row = (over: Partial<AgentInfo> = {}): AgentInfo => ({
 });
 
 beforeEach(() => {
-  useAgents.setState({ byKey: new Map(), splits: new Map(), parentLabels: new Map() });
+  useAgents.setState({ byKey: new Map(), parentLabels: new Map() });
 });
 
 describe("the badge on a child's pane (plan-21 section 6)", () => {
@@ -46,29 +46,13 @@ describe("the toast", () => {
   });
 });
 
-describe("split direction (plan-21 section 7)", () => {
-  it("goes right unless a side would be under the minimum", () => {
-    expect(splitDir(200, null)).toBe("row");
-    expect(splitDir(MIN_COLS * 2 + 1, null)).toBe("row");
-    expect(splitDir(MIN_COLS * 2, null)).toBe("col");
-    expect(splitDir(80, undefined)).toBe("col");
-    expect(splitDir(undefined, null)).toBe("row");
-  });
-
-  it("follows --split whatever the width", () => {
-    expect(splitDir(80, "right")).toBe("row");
-    expect(splitDir(300, "down")).toBe("col");
-  });
-});
-
 describe("the agents store", () => {
-  it("keeps the first split and parent label, and the latest row", () => {
+  it("keeps the first parent label, and the latest row", () => {
     const s = useAgents.getState();
-    s.set(row(), "down", "claude");
-    s.set(row({ state: "idle" }), null, "someone else");
+    s.set(row(), "claude");
+    s.set(row({ state: "idle" }), "someone else");
     const now = useAgents.getState();
     expect(now.byKey.get("c1")?.state).toBe("idle");
-    expect(now.splits.get("c1")).toBe("down");
     expect(now.parentLabels.get("c1")).toBe("claude");
   });
 

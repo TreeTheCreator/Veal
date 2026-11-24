@@ -137,6 +137,14 @@ Tasks 4–11:
   exits. A wait for `idle` on a kind with no screen rules settles once the
   agent is `unknown` and quiet (5 s with no output) after the last prompt,
   since such a kind can never read as idle.
+- **Balanced placement, not split-beside (2026-11-24).** Starting three
+  children beside one parent left a 3 | 1 grid. Now every new pane, the
+  user's or an agent's, goes through `insert`: two columns, the new pane in
+  the one with fewer panes, every divider evened out afterwards. A child sits
+  just under its parent when the parent's column is one of the emptiest.
+  `--split` is still parsed but ignored, and gone from the usage. The
+  60-column rule and the per-pane width tracking (`layout/cols.ts`) went
+  with it.
 
 ## Goal
 
