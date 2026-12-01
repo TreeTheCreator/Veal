@@ -184,7 +184,15 @@ fn as_text(bytes: Vec<u8>) -> Result<String, bool> {
 pub fn file(root: &Path, base: &str, rel: &str) -> Result<FileDiff, String> {
     let rel = safe_rel(rel)?;
     let original = git_bytes(root, &["show", &format!("{base}:{rel}")]).ok();
-    let current = std::fs::read(root.join(rel)).ok();
+    // A link shows as git stores it, its target's path, and is never followed.
+    let full = root.join(rel);
+    let current = match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::read_link(&full).ok().map(|t| t.to_string_lossy().replace('\\', "/").into_bytes())
+        }
+        Ok(m) if m.is_file() => std::fs::read(&full).ok(),
+        _ => None,
+    };
     let mut d = FileDiff { original: None, current: None, binary: false, too_large: false };
     for (bytes, slot) in [(original, &mut d.original), (current, &mut d.current)] {
         if let Some(b) = bytes {

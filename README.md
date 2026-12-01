@@ -11,11 +11,12 @@ Run Claude Code, Codex, Aider or a plain shell side by side in different project
 - **Agent detection.** When a coding agent (`claude`, `codex`, `aider`, `gemini`, `copilot`, `amp`, `goose`, `opencode`) runs in a pane, the pane turns red and is labelled with the agent's name. Quitting Veal warns you before it ends an agent's session.
 - **Files.** A live file tree for the project with a syntax-highlighted viewer and editor (Ctrl+S saves). You can create, rename (F2) and delete files; deleted files go to the Recycle Bin.
 - **Tasks.** A To do / In progress / Done board per project, saved to `.veal/tasks.json` in the project so it can be committed with the code. An "All projects" view shows every board together.
+- **Review.** The git changes of a project, or of an agent's worktree, against its base: changed files with +/- counts and a diff for each. Click a line to comment, then Send to agent types every comment into that agent's pane as one prompt. Discard a file, or stage everything and commit, from the same view.
 - **Picks up where you left off.** Panes, open files and the current view come back when you reopen Veal.
 - **Settings.** Light/dark/system theme, choice of shell (PowerShell, pwsh, cmd or WSL), and an optional proxy port passed to new terminals.
 - **Automatic updates.** Veal checks for new releases on launch and installs them when you choose.
 
-Keyboard: Ctrl+1 / Ctrl+2 / Ctrl+3 switch between Terminal, Files and Tasks.
+Keyboard: Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch between Terminal, Files, Tasks and Review.
 
 ## Install
 
