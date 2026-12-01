@@ -8,7 +8,7 @@ Run Claude Code, Codex, Aider or a plain shell side by side in different project
 
 - **Pinned projects.** The sidebar keeps your project folders one click away in every view. A dot marks any project with an agent running.
 - **Terminal.** Up to four real shell panes in a split layout you resize by dragging. Each pane opens in the selected project's folder, and different panes can sit in different projects at once.
-- **Agent detection.** When a coding agent (`claude`, `codex`, `aider`, `gemini`, `copilot`, `amp`, `goose`, `opencode`) runs in a pane, the pane turns red and is labelled with the agent's name. Quitting Veal warns you before it ends an agent's session.
+- **Agent detection.** When a coding agent (`claude`, `codex`, `aider`, `gemini`, `copilot`, `amp`, `goose`, `opencode`) runs in a pane, the pane turns red and is labelled with the agent's name, and its header says whether it is working, waiting for you, done or exited; the project's sidebar dot shows the same. When an agent finishes or needs an answer while you look elsewhere, a Windows notification takes you to its pane (Settings turns this off). Quitting Veal warns you before it ends an agent's session.
 - **Files.** A live file tree for the project with a syntax-highlighted viewer and editor (Ctrl+S saves). You can create, rename (F2) and delete files; deleted files go to the Recycle Bin.
 - **Tasks.** A To do / In progress / Done board per project, saved to `.veal/tasks.json` in the project so it can be committed with the code. An "All projects" view shows every board together.
 - **Picks up where you left off.** Panes, open files and the current view come back when you reopen Veal.
