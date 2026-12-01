@@ -1060,6 +1060,18 @@ mod tests {
         ClientMsg::PaneRead { target: target(key), lines: None, source: ReadSource::Screen }
     }
 
+    /// plan-23: the setting gates agents prompting agents, not the user.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_may_prompt_with_the_setting_off() {
+        let state = test_state();
+        let (mut user, mut agent, _) = two_panes(&state).await;
+        let msg = || ClientMsg::AgentPrompt { target: target(K2), text: "hi".into(), submit: true };
+        assert_eq!(agent.req(msg()).await, denied(DenyReason::Disabled));
+        // Past the gate: K2 is a plain shell, so there is nothing to prompt.
+        assert!(user.req(msg()).await.unwrap_err().contains("no agent is running there"));
+        state.registry.kill_all();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_reads_its_own_pane_and_no_other() {
         let state = test_state();
