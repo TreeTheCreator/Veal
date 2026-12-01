@@ -38,6 +38,9 @@ tauri-plugin-updater = "2.12.0"
 # Already in the tree through Tauri; `fs::write` puts a saved file's
 # hidden/system bits back after the rename (plan-13).
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# Agent notifications with a click callback (plan-22); the notification
+# plugin uses this crate on Windows but has no click callback on desktop.
+tauri-winrt-notification = "0.8"
 
 [dev-dependencies]
 tempfile = "3.27.0"

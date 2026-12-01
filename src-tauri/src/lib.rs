@@ -1,6 +1,7 @@
 mod bridge;
 mod db;
 mod fs;
+mod notify;
 mod tasks;
 mod watch;
 
@@ -545,6 +546,7 @@ pub fn run() {
             tasks_set_title,
             tasks_shift,
             tasks_remove,
+            notify::agent_notify,
         ])
         // A fresh page (F5, "Refresh", the dev loop's full reload) never ran the
         // old page's React cleanup, so its panes are still attached. The shells
