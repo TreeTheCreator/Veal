@@ -129,8 +129,22 @@ function SkillLineRow() {
 export function AgentSettings() {
   const agentsMayStart = useSettings((s) => s.agentsMayStart);
   const setAgentsMayStart = useSettings((s) => s.setAgentsMayStart);
+  const notifyAgents = useSettings((s) => s.notifyAgents);
+  const setNotifyAgents = useSettings((s) => s.setNotifyAgents);
   return (
     <>
+      <div className="srow wide">
+        <div className="lbl">
+          <b>Notify when an agent needs you</b>
+          <span>
+            A Windows notification when an agent finishes or waits for an answer while you are looking elsewhere. Click it
+            to go to that pane.
+          </span>
+        </div>
+        <label>
+          <input type="checkbox" checked={notifyAgents} onChange={(e) => setNotifyAgents(e.target.checked)} /> Enabled
+        </label>
+      </div>
       <div className="srow wide">
         <div className="lbl">
           <b>Agents may start agents</b>

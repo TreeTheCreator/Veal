@@ -282,3 +282,15 @@ input, select { font: inherit; color: var(--text); background: var(--bg-sunk); b
 .update-card { position: fixed; right: 20px; bottom: 20px; width: 320px; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow); padding: 14px 16px; display: grid; gap: 6px; font-size: 12.5px; color: var(--text-2); z-index: 25; }
 .update-card b { color: var(--text); font-size: 13.5px; font-weight: 600; }
 .update-card .row { margin-top: 6px; }
+
+/* Plan-22: what an agent is doing, in its pane header and on its project's dot. */
+.agent-status { font-size: 11px; padding: 1px 7px; border-radius: 999px; white-space: nowrap; color: var(--muted); background: var(--panel-2); flex: 0 0 auto; }
+.agent-status.working { color: var(--agent); background: var(--agent-soft); animation: agent-pulse 1.6s ease-in-out infinite; }
+.agent-status.waiting { color: var(--bg); background: var(--warn); font-weight: 500; }
+.agent-status.done { color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, transparent); }
+.agent-status.error { color: var(--agent); background: var(--agent-soft); }
+.dot.live.working { animation: agent-pulse 1.6s ease-in-out infinite; }
+.dot.live.waiting { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 25%, transparent); }
+.dot.live.done { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+@keyframes agent-pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .agent-status.working, .dot.live.working { animation: none; } }

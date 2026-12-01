@@ -14,6 +14,7 @@ import { basename, tilde } from "../paths";
 import { useLayout } from "../layout/store";
 import { badgeText, useAgents } from "../agents/store";
 import { labelFor } from "../agents/events";
+import { pillFor, useAgentStatus } from "../agents/status";
 import { panes } from "../layout/tree";
 import { projectForCwd, useProjects } from "../projects/store";
 import { shellForSpawn, useSettings } from "../settings/store";
@@ -62,6 +63,9 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
   const savedParent = useAgents((s) => s.parentLabels.get(sessionKey));
   const parentKey = orchestrated?.parent ?? null;
   const startedBy = badgeText(orchestrated, savedParent ?? (parentKey ? labelFor(parentKey) : undefined));
+  // What the agent is doing (plan-22).
+  const status = useAgentStatus((s) => s.byKey.get(sessionKey));
+  const pill = pillFor(status, agent, exitCode);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -272,6 +276,11 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
         <span className={`badge ${accent}`} title={agent ? `${agent} running` : undefined}>
           {agent ?? "shell"}
         </span>
+        {pill && (
+          <span className={`agent-status ${pill.status}`} title={pill.title}>
+            {pill.label}
+          </span>
+        )}
         {startedBy && (
           <button
             className="badge started"

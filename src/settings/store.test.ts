@@ -140,3 +140,17 @@ describe("agents may start agents (plan-21 section 6)", () => {
     expect(useSettings.getState().agentsMayStart).toBe(false);
   });
 });
+
+describe("agent notifications (plan-22)", () => {
+  it("are on unless saved off, and write through", async () => {
+    settingsGetAll.mockResolvedValueOnce({});
+    await useSettings.getState().load();
+    expect(useSettings.getState().notifyAgents).toBe(true);
+    settingsGetAll.mockResolvedValueOnce({ notify_agents: "0" });
+    await useSettings.getState().load();
+    expect(useSettings.getState().notifyAgents).toBe(false);
+    useSettings.getState().setNotifyAgents(true);
+    expect(settingsSet).toHaveBeenCalledWith("notify_agents", "1");
+    expect(useSettings.getState().notifyAgents).toBe(true);
+  });
+});
