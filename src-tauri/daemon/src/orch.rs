@@ -169,9 +169,9 @@ impl State {
         env
     }
 
-    /// Tell every window about an orchestrated agent's row.
+    /// Tell every window about an agent's row: orchestrated or detected.
     pub(crate) fn announce(&self, key: &str, split: Option<Split>) {
-        if let Some(e) = self.orchestra.get(key).filter(|e| e.kind.is_some()) {
+        if let Some(e) = self.orchestra.get(key).filter(|e| e.agent_kind().is_some()) {
             self.broadcast(&DaemonMsg::AgentState { info: e.info(key), split });
         }
     }
@@ -240,6 +240,42 @@ impl State {
         self.broadcast(&DaemonMsg::Agent { key: key.to_string(), agent: kind });
     }
 
+    /// Process detection saw an agent come or go in session `key` (plan-22).
+    /// One the user typed gets a state like an orchestrated agent: it starts
+    /// at `starting`, and when it goes it reads `exited` once and the entry
+    /// is reset for the next agent in that shell. An orchestrated session
+    /// already follows its own program, so detection changes nothing there.
+    pub(crate) fn detected(&self, key: &str, agent: Option<String>) {
+        let Some(e) = self.orchestra.get(key) else { return };
+        if e.kind.is_some() || e.detected == agent {
+            return;
+        }
+        let fresh = |x: &mut Entry| {
+            x.hook = None;
+            x.quiet = false;
+            x.classified_at = 0;
+            x.prompted = None;
+        };
+        match agent {
+            Some(kind) => {
+                self.orchestra.update(key, |x| {
+                    fresh(x);
+                    x.detected = Some(kind);
+                    x.state = AgentStateKind::Starting;
+                });
+                self.announce(key, None);
+            }
+            None => {
+                self.set_state(key, AgentStateKind::Exited, false);
+                self.orchestra.update(key, |x| {
+                    fresh(x);
+                    x.detected = None;
+                    x.state = AgentStateKind::Starting;
+                });
+            }
+        }
+    }
+
     fn set_state(&self, key: &str, state: AgentStateKind, quiet: bool) {
         let mut changed = false;
         self.orchestra.update(key, |e| {
@@ -276,7 +312,7 @@ impl State {
     /// task 6). The screen is read only when output has moved on.
     pub(crate) fn tick(&self) {
         for (key, e) in self.orchestra.all() {
-            let Some(kind) = e.kind.as_deref() else { continue };
+            let Some(kind) = e.agent_kind() else { continue };
             if e.state == AgentStateKind::Exited {
                 continue;
             }
@@ -561,10 +597,10 @@ impl State {
     }
 
     /// `agent_list`: an agent's own children; for the user, every agent Veal
-    /// started.
+    /// started and every agent detected in a pane (plan-22).
     pub(crate) fn agent_list(&self, caller: &Caller) -> Vec<AgentInfo> {
         let rows = match caller {
-            Caller::User => self.orchestra.all().into_iter().filter(|(_, e)| e.kind.is_some()).collect(),
+            Caller::User => self.orchestra.all().into_iter().filter(|(_, e)| e.agent_kind().is_some()).collect(),
             Caller::Agent(me) => self.orchestra.children(me),
         };
         rows.into_iter().map(|(k, e)| e.info(&k)).collect()

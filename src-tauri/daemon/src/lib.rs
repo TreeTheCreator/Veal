@@ -175,6 +175,7 @@ impl State {
         agents::start(Arc::clone(&self.registry), move |a| {
             let Some(state) = state.upgrade() else { return };
             if let Some(key) = state.registry.key_of(a.id) {
+                state.detected(&key, a.agent.clone());
                 state.broadcast(&DaemonMsg::Agent { key, agent: a.agent });
             }
         });
@@ -1602,6 +1603,54 @@ mod tests {
         // The user role has no pane to hook.
         let (mut user2, _) = hello(&state, PROTOCOL).await;
         assert_eq!(user2.req(ClientMsg::Hook { state: Some(Idle), mode: None }).await, denied(DenyReason::Scope));
+        state.registry.kill_all();
+    }
+
+    /// Plan-22: an agent detection finds in a pane the user opened gets a
+    /// state from its kind's screen rules, and reads `exited` when it goes.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detected_agent_gets_a_state() {
+        use protocol::AgentStateKind::*;
+        let state = test_state();
+        let (mut user, _) = hello(&state, PROTOCOL).await;
+        let (sid, _) = opened(user.req(spawn_msg(K1)).await);
+        ready_shell(&mut user, sid).await;
+        assert!(state.agent_list(&Caller::User).is_empty(), "a plain shell has no row");
+
+        state.detected(K1, Some("claude".into()));
+        let rows = state.agent_list(&Caller::User);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind.as_deref(), Some("claude"));
+        assert!(rows[0].name.is_none());
+        let typed = |text: &str| Frame::Input { session: sid, bytes: format!("echo {text}\r").into_bytes() }.encode();
+        user.io.write_all(&typed("esc to interrupt")).await.unwrap();
+        until_state(&state, K1, Working).await;
+        user.io.write_all(&typed("Do you want to")).await.unwrap();
+        until_state(&state, K1, Blocked).await;
+
+        // Gone: the window hears `exited`, then the entry is ready for the next one.
+        state.detected(K1, None);
+        let mut saw_exit = false;
+        while let Some(f) = user.frame().await {
+            if let Frame::Control(json) = f {
+                if let Ok(DaemonMsg::AgentState { info, .. }) = protocol::parse::<DaemonMsg>(&json) {
+                    if info.key == K1 && info.state == Exited {
+                        saw_exit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_exit, "exit announced");
+        let e = state.orchestra.get(K1).unwrap();
+        assert_eq!((e.detected, e.state, e.hook), (None, Starting, None));
+        assert!(state.agent_list(&Caller::User).is_empty());
+
+        // An orchestrated session ignores detection.
+        state.orchestra.update(K1, |e| e.kind = Some("codex".into()));
+        state.detected(K1, Some("claude".into()));
+        assert_eq!(state.orchestra.get(K1).unwrap().detected, None);
         state.registry.kill_all();
     }
 

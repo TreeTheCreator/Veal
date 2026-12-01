@@ -31,6 +31,10 @@ pub struct Entry {
     pub depth: u8,
     /// The agent kind `agent_start` launched.
     pub kind: Option<String>,
+    /// The agent process detection sees in a pane `agent_start` didn't
+    /// launch, such as a `claude` the user typed (plan-22). It gets a state
+    /// like an orchestrated agent.
+    pub detected: Option<String>,
     pub mode: Level,
     pub worktree: Option<Worktree>,
     /// For an orchestrated agent (`kind` set): its state (plan-21 section 3).
@@ -71,6 +75,7 @@ impl Entry {
             name: None,
             depth: 0,
             kind: None,
+            detected: None,
             mode: Level::Default,
             worktree: None,
             state: AgentStateKind::Starting,
@@ -82,12 +87,18 @@ impl Entry {
         }
     }
 
+    /// The kind whose screen rules apply: the one launched, else the one
+    /// detected. `None`: a plain shell, which has no state.
+    pub fn agent_kind(&self) -> Option<&str> {
+        self.kind.as_deref().or(self.detected.as_deref())
+    }
+
     /// The row `agent_list` shows for this session.
     pub fn info(&self, key: &str) -> AgentInfo {
         AgentInfo {
             key: key.to_string(),
             name: self.name.clone(),
-            kind: self.kind.clone(),
+            kind: self.agent_kind().map(str::to_string),
             state: self.state,
             quiet: self.quiet,
             mode: self.mode,
