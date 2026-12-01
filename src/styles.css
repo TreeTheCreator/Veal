@@ -294,3 +294,38 @@ input, select { font: inherit; color: var(--text); background: var(--bg-sunk); b
 .dot.live.done { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
 @keyframes agent-pulse { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .agent-status.working, .dot.live.working { animation: none; } }
+/* ---------- Review view (plan-23) ---------- */
+.files.review { grid-template-columns: 300px 1fr; }
+.rv-target { font: inherit; font-family: var(--mono); color: var(--text); background: var(--panel-2); border: 1px solid var(--line-strong); border-radius: 6px; padding: 3px 6px; max-width: 280px; }
+.rv-add { color: var(--ok); }
+.rv-del { color: var(--agent); }
+.rv-files { flex: 1; min-height: 0; overflow: auto; padding: 10px 8px; font-family: var(--mono); font-size: 12.5px; }
+.rv-none { padding: 4px 8px; }
+.rv-file .nname { flex: 1 1 auto; min-width: 0; }
+.rv-file .chip { font-size: 10.5px; padding: 0 5px; }
+.rv-counts { flex: 0 0 auto; font-size: 11.5px; color: var(--muted); }
+.rv-st { flex: 0 0 14px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.rv-st-A, .rv-st-U { color: var(--ok); }
+.rv-st-D { color: var(--agent); }
+.rv-st-M, .rv-st-T { color: var(--warn); }
+.rv-commit { flex: 0 0 auto; display: grid; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+.rv-commit textarea, .rv-draft textarea { width: 100%; resize: vertical; font: inherit; font-family: var(--sans); font-size: 12.5px; color: var(--text); background: var(--bg-sunk); border: 1px solid var(--line-strong); border-radius: 6px; padding: 6px 8px; outline: none; }
+.rv-commit textarea:focus, .rv-draft textarea:focus { border-color: var(--accent); }
+.review-diff .cm-editor.cm-merge-b .cm-changedLine { background: color-mix(in srgb, var(--ok) 11%, transparent); }
+.review-diff .cm-editor .cm-deletedChunk { background: color-mix(in srgb, var(--agent) 11%, transparent); padding-left: 0; }
+.review-diff .cm-editor.cm-merge-b .cm-changedText { background: color-mix(in srgb, var(--ok) 28%, transparent); }
+.review-diff .cm-editor .cm-deletedChunk .cm-deletedText { background: color-mix(in srgb, var(--agent) 28%, transparent); }
+.review-diff .cm-editor .cm-changedLineGutter { background: var(--ok); }
+.review-diff .cm-editor .cm-deletedLineGutter { background: var(--agent); }
+.review-diff .cm-editor .cm-collapsedLines { color: var(--muted); background: var(--panel); font-family: var(--sans); font-size: 12px; }
+.review-diff .cm-content { cursor: pointer; }
+.review-diff .cm-lineNumbers .cm-gutterElement { cursor: pointer; }
+.review-diff .cm-lineNumbers .cm-gutterElement:hover { color: var(--accent); }
+.rv-note, .rv-draft { margin: 4px 16px 6px 0; padding: 7px 10px; border: 1px solid var(--line-strong); border-left: 3px solid var(--accent); border-radius: 6px; background: var(--panel); font-family: var(--sans); font-size: 12.5px; line-height: 1.5; color: var(--text); cursor: default; white-space: pre-wrap; }
+.rv-note { display: flex; gap: 10px; align-items: flex-start; }
+.rv-note span { flex: 1; }
+.rv-x { color: var(--muted); font-size: 15px; line-height: 1; padding: 0 2px; }
+.rv-x:hover { color: var(--agent); }
+.rv-draft { display: grid; gap: 6px; }
+.rv-draft .row { display: flex; justify-content: flex-end; gap: 6px; }
+.rv-draft .btn { padding: 3px 10px; font-size: 12px; }

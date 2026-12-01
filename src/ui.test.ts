@@ -39,6 +39,13 @@ describe("terminalKeyAction (plan-16)", () => {
     expect(viewForShortcut(e)).toBe("files");
     expect(terminalKeyAction(key({ key: "9", ctrlKey: true }), false)).toBe("pass");
   });
+
+  it("Ctrl+4 opens Review (plan-23); Ctrl+5 is nothing", () => {
+    const e = key({ key: "4", ctrlKey: true });
+    expect(viewForShortcut(e)).toBe("review");
+    expect(terminalKeyAction(e, false)).toBe("view");
+    expect(viewForShortcut(key({ key: "5", ctrlKey: true }))).toBeNull();
+  });
 });
 
 describe("Settings toggle", () => {

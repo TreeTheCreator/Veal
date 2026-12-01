@@ -4,18 +4,18 @@
 import { create } from "zustand";
 import { db } from "./db";
 
-export type View = "terminal" | "files" | "tasks" | "settings";
+export type View = "terminal" | "files" | "tasks" | "review" | "settings";
 
-export const TAB_VIEWS: View[] = ["terminal", "files", "tasks"];
+export const TAB_VIEWS: View[] = ["terminal", "files", "tasks", "review"];
 
-export const TAB_LABEL: Record<View, string> = { terminal: "Terminal", files: "Files", tasks: "Tasks", settings: "Settings" };
+export const TAB_LABEL: Record<View, string> = { terminal: "Terminal", files: "Files", tasks: "Tasks", review: "Review", settings: "Settings" };
 
 export const VIEW_KEY = "view";
 
 export const isView = (v: string | undefined): v is View =>
-  v === "terminal" || v === "files" || v === "tasks" || v === "settings";
+  v === "terminal" || v === "files" || v === "tasks" || v === "review" || v === "settings";
 
-/** Ctrl+1/2/3 → Terminal / Files / Tasks. Shared with xterm's key filter. */
+/** Ctrl+1/2/3/4 → Terminal / Files / Tasks / Review. Shared with xterm's key filter. */
 export function isViewShortcut(e: KeyboardEvent): boolean {
   return e.ctrlKey && !e.altKey && !e.metaKey && e.key >= "1" && e.key <= String(TAB_VIEWS.length);
 }
@@ -62,7 +62,7 @@ const TOAST_MS = 2200;
 
 interface UiState {
   view: View;
-  /** The tab Settings returns to: the last of Terminal / Files / Tasks shown. */
+  /** The tab Settings returns to: the last of Terminal / Files / Tasks / Review shown. */
   lastTab: View;
   toast: string | null;
   setView(view: View): void;

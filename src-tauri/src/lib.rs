@@ -2,6 +2,7 @@ mod bridge;
 mod db;
 mod fs;
 mod notify;
+mod review;
 mod tasks;
 mod watch;
 
@@ -261,6 +262,49 @@ fn skill_line_add(path: String) -> Result<(), String> {
     let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
     let gap = if text.trim().is_empty() { "" } else { "\n" };
     std::fs::write(&p, format!("{text}{sep}{gap}{SKILL_LINE}\n")).map_err(|e| e.to_string())
+}
+
+// ---- review view (plan-23, src/review.rs) ----
+// The root is a pinned project or one of Veal's agent worktrees; git runs
+// on it as given, once its canonical form is confirmed to be one of those.
+
+fn review_root(db: &Db, root: &str) -> Result<std::path::PathBuf, String> {
+    let canon = std::fs::canonicalize(root.trim()).map_err(|e| format!("{root}: {e}"))?;
+    let pinned: Vec<_> = db.projects_list()?.iter().filter_map(|p| std::fs::canonicalize(&p.path).ok()).collect();
+    let worktrees = std::fs::canonicalize(veal_core::worktree::base()).ok();
+    if review::allowed(&canon, &pinned, worktrees.as_deref()) {
+        Ok(std::path::PathBuf::from(root.trim()))
+    } else {
+        Err(format!("not a pinned project or agent worktree: {root}"))
+    }
+}
+
+#[tauri::command(async)]
+fn review_status(db: State<'_, Db>, root: String, repo: Option<String>) -> Result<review::Status, String> {
+    let root = review_root(&db, &root)?;
+    review::status(&root, repo.as_deref().map(std::path::Path::new))
+}
+
+#[tauri::command(async)]
+fn review_file(db: State<'_, Db>, root: String, base: String, path: String) -> Result<review::FileDiff, String> {
+    review::file(&review_root(&db, &root)?, &base, &path)
+}
+
+#[tauri::command(async)]
+fn review_discard(db: State<'_, Db>, root: String, base: String, path: String) -> Result<(), String> {
+    review::discard(&review_root(&db, &root)?, &base, &path, fs::delete)
+}
+
+#[tauri::command(async)]
+fn review_commit(db: State<'_, Db>, root: String, message: String) -> Result<String, String> {
+    review::commit(&review_root(&db, &root)?, &message)
+}
+
+/// Types `text` into the agent in session `key` and submits it, through the
+/// daemon's `agent_prompt` (bracketed paste, then CR).
+#[tauri::command(async)]
+async fn agent_prompt(bridge: State<'_, Arc<Bridge>>, key: String, text: String) -> Result<(), String> {
+    bridge.agent_prompt(key, text).await
 }
 
 // ---- persistence (src/db.rs) ----
@@ -547,6 +591,11 @@ pub fn run() {
             tasks_shift,
             tasks_remove,
             notify::agent_notify,
+            review_status,
+            review_file,
+            review_discard,
+            review_commit,
+            agent_prompt,
         ])
         // A fresh page (F5, "Refresh", the dev loop's full reload) never ran the
         // old page's React cleanup, so its panes are still attached. The shells

@@ -484,8 +484,10 @@ impl State {
 
     /// `agent_prompt`: the text now, and the CR that submits it `submit_gap`
     /// later as its own write.
+    /// The setting gates agents only: the user prompting an agent from the
+    /// window (plan-23's Review view) is not agents driving agents.
     pub(crate) fn agent_prompt(self: &Arc<Self>, caller: &Caller, target: &Target, text: String, submit: bool, done: Done) {
-        if !self.may_start() {
+        if !self.may_start() && !matches!(caller, Caller::User) {
             return done(deny(DenyReason::Disabled));
         }
         let key = match self.target(caller, target) {
