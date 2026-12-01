@@ -246,6 +246,17 @@ fn word<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
+/// A canonical Windows path without its `\\?\` prefix, which shells and
+/// agents print oddly. A share keeps its leading `\\`: `\\?\UNC\srv\x` is
+/// `\\srv\x`, not the relative `UNC\srv\x`.
+pub fn plain_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
+    }
+}
+
 pub fn exit_code(result: &Result<ReplyBody, String>) -> i32 {
     match result {
         Ok(ReplyBody::Timeout { .. }) => 2,
@@ -361,6 +372,14 @@ mod tests {
     use super::*;
 
     const ME: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    #[test]
+    fn paths_lose_the_verbatim_prefix_but_stay_absolute() {
+        assert_eq!(plain_path(r"\\?\C:\work\veal"), r"C:\work\veal");
+        assert_eq!(plain_path(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+        assert_eq!(plain_path(r"C:\work"), r"C:\work");
+        assert_eq!(plain_path(r"\\srv\share"), r"\\srv\share");
+    }
 
     fn p(s: &str) -> Result<Parsed, String> {
         let args: Vec<String> = s.split_whitespace().map(String::from).collect();
