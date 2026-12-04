@@ -67,6 +67,8 @@ export interface ProjectFiles {
   editing: Set<string>;
   /** Unsaved edits (pathKey → draft). A file is dirty iff it is here. */
   drafts: Map<string, Draft>;
+  /** SVGs shown as their source text instead of a picture (pathKey). */
+  source: Set<string>;
 }
 
 export interface DirtyFile {
@@ -98,6 +100,8 @@ interface FilesState {
   /** Watcher batch: re-lists the shown directories a path touches, quietly re-reads the open file. */
   onChanged(batch: Batch): void;
   forget(projectId: number): void;
+  /** Shows an SVG as its source text (on) or as a picture (off); off is refused while it is dirty. */
+  setSource(projectId: number, path: string, on: boolean): void;
   /** Turns edit mode on/off for a file; off is ignored while it is dirty. */
   setEditing(projectId: number, path: string, on: boolean): void;
   /** First keystroke: records a draft against the loaded mtime. */
@@ -131,7 +135,17 @@ const empty = (root: string): ProjectFiles => ({
   file: null,
   editing: new Set(),
   drafts: new Map(),
+  source: new Set(),
 });
+
+/**
+ * The mime type `path` is shown as in project `p`, or null when it is shown
+ * as text: every image, except an SVG whose Source view is on.
+ */
+export function shownAsImage(p: ProjectFiles | undefined, path: string): string | null {
+  const mime = imageMime(path);
+  return mime && !(mime === "image/svg+xml" && p?.source.has(pathKey(path))) ? mime : null;
+}
 
 export const detectCrlf = (text: string): boolean => text.includes("\r\n");
 
@@ -214,7 +228,7 @@ export const useFiles = create<FilesState>((set, get) => {
   };
 
   const read = (projectId: number, path: string, quiet = false) => {
-    const mime = imageMime(path);
+    const mime = shownAsImage(get().byProject.get(projectId), path);
     if (mime) return readImage(projectId, path, mime, quiet);
     const key = pathKey(path);
     const p = get().byProject.get(projectId);
@@ -340,12 +354,35 @@ export const useFiles = create<FilesState>((set, get) => {
       set({ byProject: next, saved });
     },
 
+    setSource(projectId, path, on) {
+      if (imageMime(path) !== "image/svg+xml") return;
+      const key = pathKey(path);
+      const p = get().byProject.get(projectId);
+      if (!p || p.source.has(key) === on) return;
+      // Back to the picture would hide unsaved edits.
+      if (!on && p.drafts.has(key)) {
+        toast("Save or discard your edits first");
+        return;
+      }
+      patch(projectId, (q) => {
+        const source = new Set(q.source);
+        const editing = new Set(q.editing);
+        if (on) source.add(key);
+        else {
+          source.delete(key);
+          editing.delete(key);
+        }
+        return { source, editing };
+      });
+      if (pathKey(get().byProject.get(projectId)?.open ?? "") === key) read(projectId, path);
+    },
+
     setEditing(projectId, path, on) {
       const key = pathKey(path);
       patch(projectId, (p) => {
         if (p.editing.has(key) === on || (!on && p.drafts.has(key))) return {};
-        // An image is never editable (plan-25).
-        if (on && imageMime(path)) return {};
+        // An image is never editable (plan-25); an SVG only in its Source view.
+        if (on && shownAsImage(p, path)) return {};
         // A lossy file is never editable: a save would write U+FFFD over the original bytes.
         if (on && pathKey(p.open ?? "") === key && p.file?.status === "loaded" && p.file.lossy) return {};
         const editing = new Set(p.editing);
@@ -358,7 +395,7 @@ export const useFiles = create<FilesState>((set, get) => {
     markDirty(projectId, path) {
       const key = pathKey(path);
       patch(projectId, (p) => {
-        if (p.drafts.has(key) || !p.editing.has(key) || imageMime(path)) return {};
+        if (p.drafts.has(key) || !p.editing.has(key) || shownAsImage(p, path)) return {};
         const mtime = pathKey(p.open ?? "") === key && p.file?.status === "loaded" ? p.file.mtime : 0;
         const drafts = new Map(p.drafts);
         drafts.set(key, { state: null, mtime, path });
@@ -381,8 +418,9 @@ export const useFiles = create<FilesState>((set, get) => {
       const key = pathKey(path);
       const p = get().byProject.get(projectId);
       if (!p || pathKey(p.open ?? "") !== key || p.file?.status !== "loaded") return false;
-      // Image files are never written from Veal (plan-25); Rust refuses them too.
-      if (imageMime(path)) return false;
+      // Images are never written from Veal (plan-25); Rust refuses them too.
+      // An SVG's Source view is text (status "loaded"), so it saves.
+      if (shownAsImage(p, path)) return false;
       // Never write a lossy rendering back over the original bytes (plan-16).
       if (p.file.lossy) return false;
       const { crlf, bom, mtime } = p.file;
@@ -473,8 +511,11 @@ export const useFiles = create<FilesState>((set, get) => {
         set({ edit: null });
         return true;
       }
-      // A draft moved to an image name could never be saved (plan-25).
-      if (imageMime(name) && get().byProject.get(projectId)?.drafts.has(pathKey(path))) {
+      // A draft moved to an image name could never be saved (plan-25). An
+      // SVG in its Source view keeps it, as the view moves with the rename.
+      const before = get().byProject.get(projectId);
+      const keepsSource = imageMime(name) === "image/svg+xml" && before?.source.has(pathKey(path));
+      if (imageMime(name) && !keepsSource && before?.drafts.has(pathKey(path))) {
         toast("Save or discard your edits first");
         return false;
       }
@@ -483,12 +524,15 @@ export const useFiles = create<FilesState>((set, get) => {
         own(path, ...(parent ? [joinPath(parent, name)] : []));
         const to = await fs.rename(path, name);
         set({ edit: null });
-        const openBefore = get().byProject.get(projectId)?.open ?? null;
+        const pBefore = get().byProject.get(projectId);
+        const openBefore = pBefore?.open ?? null;
+        const wasImage = openBefore !== null && shownAsImage(pBefore, openBefore) !== null;
         patch(projectId, (p) => rekeyProject(p, path, to));
         if (parent) list(projectId, parent);
         // The open file crossed the text/image line: the other viewer takes over.
-        const openAfter = get().byProject.get(projectId)?.open ?? null;
-        if (openBefore && openAfter && !imageMime(openBefore) !== !imageMime(openAfter)) read(projectId, openAfter);
+        const pAfter = get().byProject.get(projectId);
+        const openAfter = pAfter?.open ?? null;
+        if (openBefore && openAfter && wasImage !== (shownAsImage(pAfter, openAfter) !== null)) read(projectId, openAfter);
         return true;
       } catch (e) {
         toast(String(e));

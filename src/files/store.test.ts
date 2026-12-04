@@ -539,7 +539,7 @@ describe("editing and drafts", () => {
 });
 
 describe("images (plan-25)", () => {
-  const PNG = `${A}\logo.png`;
+  const PNG = `${A}\\logo.png`;
   const image = () => useFiles.getState().byProject.get(1)!.file as { status: string; gen: number; mime: string; size: number };
 
   async function openImage() {
@@ -565,7 +565,7 @@ describe("images (plan-25)", () => {
 
   it("an SVG is an image too", async () => {
     useFiles.getState().ensure(1, A);
-    useFiles.getState().openFile(1, `${A}\icon.SVG`);
+    useFiles.getState().openFile(1, `${A}\\icon.SVG`);
     await flush();
     expect(read).not.toHaveBeenCalled();
     expect(image().mime).toBe("image/svg+xml");
@@ -624,7 +624,7 @@ describe("images (plan-25)", () => {
   });
 
   it("refuses to rename a dirty file to an image name", async () => {
-    const F = `${A}\notes.txt`;
+    const F = `${A}\\notes.txt`;
     const s = useFiles.getState();
     s.ensure(1, A);
     s.openFile(1, F);
@@ -638,21 +638,21 @@ describe("images (plan-25)", () => {
   });
 
   it("renaming the open file across the text/image line switches viewers", async () => {
-    const F = `${A}\a.txt`;
+    const F = `${A}\\a.txt`;
     const s = useFiles.getState();
     s.ensure(1, A);
     s.openFile(1, F);
     await flush();
     expect(useFiles.getState().byProject.get(1)!.file?.status).toBe("loaded");
-    rename.mockResolvedValueOnce(`${A}\a.svg`);
+    rename.mockResolvedValueOnce(`${A}\\a.svg`);
     expect(await useFiles.getState().rename(1, F, "a.svg")).toBe(true);
     await flush();
-    expect(readImage).toHaveBeenCalledWith(`${A}\a.svg`);
+    expect(readImage).toHaveBeenCalledWith(`${A}\\a.svg`);
     expect(image().status).toBe("image");
 
     read.mockClear();
-    rename.mockResolvedValueOnce(`${A}\a.txt`);
-    expect(await useFiles.getState().rename(1, `${A}\a.svg`, "a.txt")).toBe(true);
+    rename.mockResolvedValueOnce(`${A}\\a.txt`);
+    expect(await useFiles.getState().rename(1, `${A}\\a.svg`, "a.txt")).toBe(true);
     await flush();
     expect(read).toHaveBeenCalledWith(F);
     expect(useFiles.getState().byProject.get(1)!.file?.status).toBe("loaded");
@@ -662,5 +662,72 @@ describe("images (plan-25)", () => {
     await openImage();
     useFiles.getState().forget(1);
     expect(useFiles.getState().byProject.has(1)).toBe(false);
+  });
+});
+
+describe("SVG source view", () => {
+  const SVG = `${A}\\icon.svg`;
+  const p = () => useFiles.getState().byProject.get(1)!;
+
+  async function openSvg() {
+    useFiles.getState().ensure(1, A);
+    useFiles.getState().openFile(1, SVG);
+    await flush();
+  }
+
+  it("Source shows the text, which can be edited and saved", async () => {
+    await openSvg();
+    expect(p().file?.status).toBe("image");
+    useFiles.getState().setSource(1, SVG, true);
+    await flush();
+    expect(read).toHaveBeenCalledWith(SVG);
+    expect(p().file?.status).toBe("loaded");
+    useFiles.getState().setEditing(1, SVG, true);
+    useFiles.getState().markDirty(1, SVG);
+    expect(p().drafts.has(pathKey(SVG))).toBe(true);
+    write.mockResolvedValueOnce({ size: 6, mtime: 1001 });
+    expect(await useFiles.getState().save(1, SVG, "<svg/>")).toBe(true);
+    expect(write).toHaveBeenCalledWith(SVG, "<svg/>", expect.anything());
+  });
+
+  it("Preview is refused while dirty, and otherwise leaves edit mode for the picture", async () => {
+    await openSvg();
+    const s = useFiles.getState();
+    s.setSource(1, SVG, true);
+    await flush();
+    s.setEditing(1, SVG, true);
+    s.markDirty(1, SVG);
+    s.setSource(1, SVG, false);
+    expect(showToast).toHaveBeenCalledWith("Save or discard your edits first");
+    expect(p().source.has(pathKey(SVG))).toBe(true);
+
+    s.discard(1, SVG);
+    await flush();
+    s.setEditing(1, SVG, true);
+    s.setSource(1, SVG, false);
+    await flush();
+    expect(p().source.size).toBe(0);
+    expect(p().editing.size).toBe(0);
+    expect(p().file?.status).toBe("image");
+  });
+
+  it("is only for SVG", async () => {
+    await openSvg();
+    useFiles.getState().setSource(1, `${A}\\logo.png`, true);
+    expect(p().source.size).toBe(0);
+  });
+
+  it("a dirty source view may be renamed to another SVG and stays text", async () => {
+    await openSvg();
+    const s = useFiles.getState();
+    s.setSource(1, SVG, true);
+    await flush();
+    s.setEditing(1, SVG, true);
+    s.markDirty(1, SVG);
+    rename.mockResolvedValueOnce(`${A}\\logo2.svg`);
+    expect(await useFiles.getState().rename(1, SVG, "logo2.svg")).toBe(true);
+    expect(p().source.has(pathKey(`${A}\\logo2.svg`))).toBe(true);
+    expect(p().drafts.has(pathKey(`${A}\\logo2.svg`))).toBe(true);
+    expect(p().file?.status).toBe("loaded");
   });
 });

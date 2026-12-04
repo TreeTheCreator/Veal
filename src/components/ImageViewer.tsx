@@ -22,6 +22,8 @@ interface Props {
   mime: string;
   size: number;
   gen: number;
+  /** An SVG's "Source" button: switches the Files view to its text. */
+  onSource?: () => void;
 }
 
 type Mode = { kind: "fit" } | { kind: "scale"; scale: number };
@@ -32,7 +34,7 @@ interface Shown {
   nat: Size;
 }
 
-export function ImageViewer({ active, path, label, bytes, mime, size, gen }: Props) {
+export function ImageViewer({ active, path, label, bytes, mime, size, gen, onSource }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const [stage, setStage] = useState<Size>({ w: 0, h: 0 });
   const [shown, setShown] = useState<Shown | null>(null);
@@ -191,6 +193,11 @@ export function ImageViewer({ active, path, label, bytes, mime, size, gen }: Pro
             1:1
           </button>
         </span>
+      )}
+      {onSource && (
+        <button className="btn ghost" onClick={onSource} title="Show the SVG's text, to read or edit it">
+          Source
+        </button>
       )}
       <span className="pill">image</span>
     </div>

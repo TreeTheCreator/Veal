@@ -347,3 +347,13 @@ remote-debugging port against a scratch project of test images.
    file).
 10. **No extras in this step:** no copy-image, rotate, image diff in the
     Review view, colour picker or GIF play/pause.
+
+## Addendum: SVG source view
+
+SVG is text that projects edit by hand, so an SVG opens as a picture with a
+**Source** button in the head that switches to the ordinary text viewer, where
+Edit and Save work as for any file. **Preview** switches back; it is refused
+while the source has unsaved edits. The choice is per file, kept in
+`ProjectFiles.source` (moved by renames, dropped by deletes, not persisted).
+Rust refuses to read or write only raster images (`fs::is_raster`); the
+picture is still only ever an `<img>`, so the SVG safety rules above hold.

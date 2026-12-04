@@ -21,6 +21,7 @@ function project(over: Partial<ProjectFiles> = {}): ProjectFiles {
     file: null,
     editing: new Set(),
     drafts: new Map(),
+    source: new Set(),
     ...over,
   };
 }

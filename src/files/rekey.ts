@@ -29,11 +29,13 @@ export function rekeyProject(p: ProjectFiles, from: string, to: string): Project
   const editing = new Set<string>();
   for (const k of p.editing) editing.add(move(k));
   const drafts = new Map<string, Draft>();
+  const source = new Set<string>();
+  for (const k of p.source) source.add(move(k));
   for (const [k, d] of p.drafts) {
     drafts.set(move(k), isUnder(k, fromKey) ? { ...d, path: moved(d.path, from, to) } : d);
   }
   const open = p.open && isUnder(pathKey(p.open), fromKey) ? moved(p.open, from, to) : p.open;
-  return { ...p, dirs, expanded, editing, drafts, open };
+  return { ...p, dirs, expanded, editing, drafts, source, open };
 }
 
 /** Every path-keyed entry at or under `path` is gone; the open file closes if it was inside. */
@@ -44,6 +46,7 @@ export function dropUnder(p: ProjectFiles, path: string): ProjectFiles {
   const expanded = new Set([...p.expanded].filter(keep));
   const editing = new Set([...p.editing].filter(keep));
   const drafts = new Map([...p.drafts].filter(([k]) => keep(k)));
+  const source = new Set([...p.source].filter(keep));
   const inside = p.open !== null && isUnder(pathKey(p.open), underKey);
-  return { ...p, dirs, expanded, editing, drafts, open: inside ? null : p.open, file: inside ? null : p.file };
+  return { ...p, dirs, expanded, editing, drafts, source, open: inside ? null : p.open, file: inside ? null : p.file };
 }

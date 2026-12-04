@@ -95,8 +95,9 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
 /// UTF-8 (lossily decoded, BOM stripped). Errors: `too large: N bytes`,
 /// `binary`, or the io error.
 pub fn read(path: &Path) -> Result<FileText, String> {
-    // Images go through `read_image` (plan-25); SVG is text but never shown as text.
-    if image_mime(path).is_some() {
+    // Raster images go through `read_image` (plan-25). SVG is text: the
+    // viewer shows it as a picture, and as this text when Source is on.
+    if is_raster(path) {
         return Err("image".into());
     }
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -147,6 +148,11 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         _ => return None,
     })
+}
+
+/// An image other than SVG: never text, so never read as text or written.
+pub fn is_raster(path: &Path) -> bool {
+    image_mime(path).is_some_and(|m| m != "image/svg+xml")
 }
 
 /// An image's bytes, for an `<img>` in the webview. Errors: `not an image`,
@@ -213,8 +219,9 @@ pub fn write(
     bom: bool,
     expected_mtime: Option<u64>,
 ) -> Result<Written, String> {
-    // Image files are never written from the editor (plan-25), Overwrite included.
-    if image_mime(path).is_some() {
+    // Raster images are never written from the editor (plan-25), Overwrite
+    // included. SVG is text and is saved from its Source view.
+    if is_raster(path) {
         return Err("image files are not written from Veal".into());
     }
     let before = match std::fs::metadata(path) {
@@ -768,16 +775,20 @@ mod tests {
     }
 
     #[test]
-    fn images_are_never_read_as_text_or_written() {
+    fn raster_images_are_never_read_as_text_or_written() {
         let tmp = tempfile::tempdir().unwrap();
         let png = tmp.path().join("x.png");
         fs::write(&png, PNG_1X1).unwrap();
         let svg = tmp.path().join("x.svg");
         fs::write(&svg, "<svg/>").unwrap();
         assert_eq!(read(&png).unwrap_err(), "image");
-        assert_eq!(read(&svg).unwrap_err(), "image");
+        // SVG is text: its Source view reads and saves it like any other file.
+        assert_eq!(read(&svg).unwrap().text, "<svg/>");
+        let mtime = stat(&svg).unwrap().mtime;
+        write(&svg, "<svg width='1'/>", false, false, Some(mtime)).unwrap();
+        assert_eq!(fs::read_to_string(&svg).unwrap(), "<svg width='1'/>");
 
-        for (path, bytes) in [(&png, &PNG_1X1[..]), (&svg, &b"<svg/>"[..])] {
+        for (path, bytes) in [(&png, &PNG_1X1[..])] {
             let mtime = stat(path).unwrap().mtime;
             for expected in [None, Some(mtime)] {
                 assert_eq!(
@@ -791,6 +802,7 @@ mod tests {
         assert!(!names.contains(TMP_SUFFIX), "{names}");
         assert_eq!(write(&tmp.path().join("new.PNG"), "x", false, false, None).unwrap_err(), "image files are not written from Veal");
         assert!(!tmp.path().join("new.PNG").exists());
+        assert!(is_raster(Path::new("a.png")) && !is_raster(Path::new("a.svg")) && !is_raster(Path::new("a.txt")));
     }
 
     #[test]

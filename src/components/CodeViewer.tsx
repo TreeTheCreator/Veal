@@ -40,6 +40,10 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
   const setEditing = useFiles((s) => s.setEditing);
   const discard = useFiles((s) => s.discard);
   const save = useFiles((s) => s.save);
+  const setSource = useFiles((s) => s.setSource);
+  const isSvg = path !== null && imageMime(path) === "image/svg+xml";
+  /** An SVG shown as its text (Source on), not as a picture. */
+  const svgSource = useFiles((s) => isSvg && !!s.byProject.get(projectId)?.source.has(pathKey(path!)));
   const viewRef = useRef<EditorView | null>(null);
 
   const loaded = file?.status === "loaded" ? file : null;
@@ -108,6 +112,7 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
           mime={file.mime}
           size={file.size}
           gen={file.gen}
+          onSource={isSvg ? () => setSource(projectId, path, true) : undefined}
         />
       </div>
     );
@@ -120,6 +125,16 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
           <span className="viewer-path">{projectName} / <b>{rel}</b></span>
           <span className="grow" />
           {loaded && <span>{formatSize(loaded.size)}</span>}
+          {svgSource && path && (
+            <button
+              className="btn ghost"
+              onClick={() => setSource(projectId, path, false)}
+              disabled={dirty}
+              title={dirty ? "Save or discard your edits first" : "Show the picture"}
+            >
+              Preview
+            </button>
+          )}
           {loaded && path && (
             <>
               {dirty && (
@@ -169,7 +184,7 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
           onSave={() => doSave()}
         />
       ) : (
-        <ViewerMessage rel={rel} file={file} image={path !== null && imageMime(path) !== null} />
+        <ViewerMessage rel={rel} file={file} image={path !== null && imageMime(path) !== null && !svgSource} />
       )}
     </div>
   );
