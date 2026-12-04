@@ -8,6 +8,8 @@ const write = vi.fn<(path: string, text: string, o: unknown) => Promise<unknown>
 const create = vi.fn<(dir: string, name: string, kind: string) => Promise<string>>();
 const rename = vi.fn<(path: string, name: string) => Promise<string>>();
 const del = vi.fn<(path: string) => Promise<void>>();
+const readImage = vi.fn<(path: string) => Promise<ArrayBuffer>>();
+const stat = vi.fn<(path: string) => Promise<{ size: number; mtime: number }>>();
 vi.mock("../fs", () => ({
   fs: {
     list: (d: string) => list(d),
@@ -16,6 +18,8 @@ vi.mock("../fs", () => ({
     create: (d: string, n: string, k: string) => create(d, n, k),
     rename: (p: string, n: string) => rename(p, n),
     delete: (p: string) => del(p),
+    readImage: (p: string) => readImage(p),
+    stat: (p: string) => stat(p),
   },
 }));
 const showToast = vi.fn();
@@ -45,6 +49,10 @@ beforeEach(() => {
   read.mockImplementation(async () => ({ text: "hi\n", size: 3, mtime: 1000, bom: false, lossy: false }));
   write.mockReset();
   showToast.mockReset();
+  readImage.mockReset();
+  stat.mockReset();
+  readImage.mockImplementation(async () => new Uint8Array([1, 2, 3, 4]).buffer);
+  stat.mockImplementation(async () => ({ size: 4, mtime: 2000 }));
 });
 
 describe("files store", () => {
@@ -527,5 +535,132 @@ describe("editing and drafts", () => {
       expect(useFiles.getState().byProject.has(1)).toBe(false);
       expect(settingsSet).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("images (plan-25)", () => {
+  const PNG = `${A}\logo.png`;
+  const image = () => useFiles.getState().byProject.get(1)!.file as { status: string; gen: number; mime: string; size: number };
+
+  async function openImage() {
+    useFiles.getState().ensure(1, A);
+    useFiles.getState().openFile(1, PNG);
+    await flush();
+  }
+
+  it("opens through stat + readImage, never the text read", async () => {
+    await openImage();
+    expect(read).not.toHaveBeenCalled();
+    expect(stat).toHaveBeenCalledWith(PNG);
+    expect(readImage).toHaveBeenCalledWith(PNG);
+    expect(useFiles.getState().byProject.get(1)!.file).toEqual({
+      status: "image",
+      bytes: expect.any(ArrayBuffer),
+      mime: "image/png",
+      size: 4,
+      mtime: 2000,
+      gen: expect.any(Number),
+    });
+  });
+
+  it("an SVG is an image too", async () => {
+    useFiles.getState().ensure(1, A);
+    useFiles.getState().openFile(1, `${A}\icon.SVG`);
+    await flush();
+    expect(read).not.toHaveBeenCalled();
+    expect(image().mime).toBe("image/svg+xml");
+  });
+
+  it("can never enter edit mode, get a draft or be saved", async () => {
+    await openImage();
+    const s = useFiles.getState();
+    s.setEditing(1, PNG, true);
+    s.markDirty(1, PNG);
+    expect(useFiles.getState().byProject.get(1)!.editing.size).toBe(0);
+    expect(useFiles.getState().byProject.get(1)!.drafts.size).toBe(0);
+    expect(await s.save(1, PNG, "text", true)).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("a watcher batch with an unchanged stat skips the bytes", async () => {
+    await openImage();
+    const gen = image().gen;
+    readImage.mockClear();
+    useFiles.getState().onChanged({ projectId: 1, paths: [PNG] });
+    await flush();
+    expect(stat).toHaveBeenCalledTimes(2);
+    expect(readImage).not.toHaveBeenCalled();
+    expect(image().gen).toBe(gen);
+  });
+
+  it("a newer mtime re-reads in place, without a loading flip", async () => {
+    await openImage();
+    const gen = image().gen;
+    stat.mockImplementationOnce(async () => ({ size: 4, mtime: 3000 }));
+    readImage.mockImplementationOnce(async () => new Uint8Array([9, 9]).buffer);
+    useFiles.getState().onChanged({ projectId: 1, paths: [PNG] });
+    expect(image().status).toBe("image");
+    await flush();
+    expect(image().gen).toBeGreaterThan(gen);
+    expect(image().size).toBe(2);
+  });
+
+  it("a deleted image becomes a read error", async () => {
+    await openImage();
+    stat.mockImplementationOnce(async () => {
+      throw "logo.png: not found";
+    });
+    useFiles.getState().refresh(1);
+    await flush();
+    expect(useFiles.getState().byProject.get(1)!.file).toEqual({ status: "error", error: "logo.png: not found" });
+  });
+
+  it("a cap error from readImage is shown as an error", async () => {
+    readImage.mockImplementationOnce(async () => {
+      throw "too large: 40000000 bytes";
+    });
+    await openImage();
+    expect(useFiles.getState().byProject.get(1)!.file).toEqual({ status: "error", error: "too large: 40000000 bytes" });
+  });
+
+  it("refuses to rename a dirty file to an image name", async () => {
+    const F = `${A}\notes.txt`;
+    const s = useFiles.getState();
+    s.ensure(1, A);
+    s.openFile(1, F);
+    await flush();
+    s.setEditing(1, F, true);
+    s.markDirty(1, F);
+    expect(await useFiles.getState().rename(1, F, "notes.png")).toBe(false);
+    expect(rename).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith("Save or discard your edits first");
+    expect(useFiles.getState().byProject.get(1)!.drafts.has(pathKey(F))).toBe(true);
+  });
+
+  it("renaming the open file across the text/image line switches viewers", async () => {
+    const F = `${A}\a.txt`;
+    const s = useFiles.getState();
+    s.ensure(1, A);
+    s.openFile(1, F);
+    await flush();
+    expect(useFiles.getState().byProject.get(1)!.file?.status).toBe("loaded");
+    rename.mockResolvedValueOnce(`${A}\a.svg`);
+    expect(await useFiles.getState().rename(1, F, "a.svg")).toBe(true);
+    await flush();
+    expect(readImage).toHaveBeenCalledWith(`${A}\a.svg`);
+    expect(image().status).toBe("image");
+
+    read.mockClear();
+    rename.mockResolvedValueOnce(`${A}\a.txt`);
+    expect(await useFiles.getState().rename(1, `${A}\a.svg`, "a.txt")).toBe(true);
+    await flush();
+    expect(read).toHaveBeenCalledWith(F);
+    expect(useFiles.getState().byProject.get(1)!.file?.status).toBe("loaded");
+  });
+
+  it("forget drops the image", async () => {
+    await openImage();
+    useFiles.getState().forget(1);
+    expect(useFiles.getState().byProject.has(1)).toBe(false);
   });
 });

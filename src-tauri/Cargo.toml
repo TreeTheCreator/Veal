@@ -33,6 +33,7 @@ tauri-plugin-single-instance = "2"
 notify = "8"
 trash = "5"
 tauri-plugin-updater = "2.12.0"
+imagesize = "0.15.0"
 
 [target.'cfg(windows)'.dependencies]
 # Already in the tree through Tauri; `fs::write` puts a saved file's

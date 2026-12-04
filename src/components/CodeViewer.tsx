@@ -9,12 +9,15 @@ import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { imageMime } from "../files/image";
 import { languageFor } from "../files/lang";
 import { useFiles, type FileState } from "../files/store";
 import { viewerHighlight, viewerTheme } from "../files/theme";
 import { formatSize, pathKey } from "../files/tree";
+import { ImageViewer } from "./ImageViewer";
 
 const READ_CAP_LABEL = "2 MB";
+const IMAGE_CAP_LABEL = "32 MB";
 
 /** Nothing is shown for reads shorter than this; a flash of "Loading…" is worse than a blank. */
 const LOADING_DELAY_MS = 150;
@@ -47,6 +50,8 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
   };
   const saveRef = useRef(doSave);
   saveRef.current = doSave;
+  const imageShown = useRef(false);
+  imageShown.current = file?.status === "image";
 
   // Ctrl+S / Ctrl+F from the tree (or anywhere in the view) reach the editor
   // instead of WebView2's own "Save page" dialog / find bar. Ctrl+S is
@@ -62,6 +67,11 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
         return;
       }
       if (k !== "f") return;
+      // Nothing to search in an image, and WebView2's find bar must not open over it.
+      if (imageShown.current) {
+        e.preventDefault();
+        return;
+      }
       const v = viewRef.current;
       if (!v || v.dom.contains(e.target as Node)) return; // the editor's own keymap handles it
       e.preventDefault();
@@ -85,6 +95,23 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
           : editing
             ? null
             : { text: "read-only", cls: "" };
+
+  if (file?.status === "image" && path && rel) {
+    return (
+      <div className="viewer">
+        <ImageViewer
+          key={`${projectId}:${pathKey(path)}`}
+          active={active}
+          path={path}
+          label={<>{projectName} / <b>{rel}</b></>}
+          bytes={file.bytes}
+          mime={file.mime}
+          size={file.size}
+          gen={file.gen}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="viewer">
@@ -142,13 +169,13 @@ export function CodeViewer({ active, projectId, projectName, path, rel, file, ed
           onSave={() => doSave()}
         />
       ) : (
-        <ViewerMessage rel={rel} file={file} />
+        <ViewerMessage rel={rel} file={file} image={path !== null && imageMime(path) !== null} />
       )}
     </div>
   );
 }
 
-function ViewerMessage({ rel, file }: { rel: string | null; file: FileState | null }) {
+function ViewerMessage({ rel, file, image }: { rel: string | null; file: FileState | null; image: boolean }) {
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     setSlow(false);
@@ -167,14 +194,17 @@ function ViewerMessage({ rel, file }: { rel: string | null; file: FileState | nu
     );
   }
   if (file.status === "loading") return <div className="viewer-empty">{slow ? "Loading…" : ""}</div>;
-  if (file.status === "error") return <div className="viewer-empty">{describeError(file.error)}</div>;
+  if (file.status === "error") return <div className="viewer-empty">{describeError(file.error, image)}</div>;
   return null;
 }
 
-function describeError(error: string): string {
+export function describeError(error: string, image = false): string {
   if (error === "binary") return "Binary file — not shown";
+  if (error === "image") return "Image";
   const big = error.match(/^too large: (\d+) bytes$/);
-  if (big) return `${formatSize(Number(big[1]))} — the viewer caps at ${READ_CAP_LABEL}`;
+  if (big) return `${formatSize(Number(big[1]))} — ${image ? `images cap at ${IMAGE_CAP_LABEL}` : `the viewer caps at ${READ_CAP_LABEL}`}`;
+  const px = error.match(/^too many pixels: (\d+) x (\d+)$/);
+  if (px) return `${px[1]} × ${px[2]} — over the 64-megapixel cap`;
   return error;
 }
 

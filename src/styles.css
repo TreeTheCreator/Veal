@@ -223,6 +223,18 @@ svg.i { flex: 0 0 auto; }
 .code { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .code .cm-editor { flex: 1; min-height: 0; }
 .code .cm-activeLine { background: color-mix(in srgb, var(--panel) 40%, transparent); }
+/* Image viewer (plan-25): a scrolling stage, a canvas sized to the zoomed image plus padding, the image centred in it over a checkerboard. */
+.image-stage { flex: 1; min-height: 0; overflow: auto; background: var(--bg); outline: none; }
+.image-stage.pannable { cursor: grab; }
+.image-stage.dragging { cursor: grabbing; user-select: none; }
+.image-canvas { display: grid; place-items: center; }
+.image-frame { background-color: color-mix(in srgb, var(--text) 7%, var(--bg)); background-image: conic-gradient(color-mix(in srgb, var(--text) 16%, var(--bg)) 25%, transparent 0 50%, color-mix(in srgb, var(--text) 16%, var(--bg)) 0 75%, transparent 0); background-size: 16px 16px; box-shadow: 0 0 0 1px var(--line); }
+.image-frame img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.image-frame.pixelated img { image-rendering: pixelated; }
+.viewer-head .zoom-group { display: inline-flex; align-items: center; gap: 2px; }
+.viewer-head .zoom-group .btn { padding: 3px 8px; }
+.viewer-head .zoom-group .btn.on { background: var(--sel); border-color: var(--line-strong); }
+.viewer-head .zoom-label { min-width: 58px; justify-content: center; font-variant-numeric: tabular-nums; }
 
 /* ---------- Settings sheet ---------- */
 .settings-view .sheet { max-width: 580px; margin: 8px 24px; display: grid; }

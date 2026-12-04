@@ -10,6 +10,7 @@ import { useUi } from "../ui";
 import { useActivity } from "./activity";
 import { dropUnder, isUnder, rekeyProject } from "./rekey";
 import type { SavedFiles } from "./persist";
+import { imageMime } from "./image";
 import { flatten, pathKey, type DirState } from "./tree";
 import { affected, parentPath } from "./watch";
 
@@ -34,6 +35,16 @@ export type FileState =
       saving: boolean;
       conflict: "changed" | "deleted" | null;
       /** Bumped every time a read replaces the text; a save keeps it, so the editor knows when to rebuild. */
+      gen: number;
+    }
+  | {
+      /** An image (plan-25): shown by ImageViewer, never in the editor, never written. */
+      status: "image";
+      bytes: ArrayBuffer;
+      mime: string;
+      size: number;
+      mtime: number;
+      /** Bumped every time new bytes arrive. */
       gen: number;
     }
   | { status: "error"; error: string };
@@ -178,7 +189,33 @@ export const useFiles = create<FilesState>((set, get) => {
    * unchanged mtime + size is a no-op, which is what swallows the watcher
    * event our own save raises so the cursor stays put.
    */
+  /**
+   * The image branch of `read` (plan-25). Quiet re-reads stat first and skip
+   * the bytes when neither mtime nor size changed. Images have no drafts.
+   */
+  const readImage = (projectId: number, path: string, mime: string, quiet: boolean) => {
+    const key = pathKey(path);
+    const p = get().byProject.get(projectId);
+    const cur = quiet && pathKey(p?.open ?? "") === key && p?.file?.status === "image" ? p.file : null;
+    if (!cur) patch(projectId, () => ({ open: path, file: { status: "loading" } }));
+    const still = () => pathKey(get().byProject.get(projectId)?.open ?? "") === key;
+    fs.stat(path)
+      .then(async (st) => {
+        if (!still() || (cur && st.mtime === cur.mtime && st.size === cur.size)) return;
+        const bytes = await fs.readImage(path);
+        if (!still()) return;
+        patch(projectId, () => ({
+          file: { status: "image", bytes, mime, size: bytes.byteLength, mtime: st.mtime, gen: ++generation },
+        }));
+      })
+      .catch((e) => {
+        if (still()) patch(projectId, () => ({ file: { status: "error", error: String(e) } }));
+      });
+  };
+
   const read = (projectId: number, path: string, quiet = false) => {
+    const mime = imageMime(path);
+    if (mime) return readImage(projectId, path, mime, quiet);
     const key = pathKey(path);
     const p = get().byProject.get(projectId);
     const draft = p?.drafts.get(key);
@@ -307,6 +344,8 @@ export const useFiles = create<FilesState>((set, get) => {
       const key = pathKey(path);
       patch(projectId, (p) => {
         if (p.editing.has(key) === on || (!on && p.drafts.has(key))) return {};
+        // An image is never editable (plan-25).
+        if (on && imageMime(path)) return {};
         // A lossy file is never editable: a save would write U+FFFD over the original bytes.
         if (on && pathKey(p.open ?? "") === key && p.file?.status === "loaded" && p.file.lossy) return {};
         const editing = new Set(p.editing);
@@ -319,7 +358,7 @@ export const useFiles = create<FilesState>((set, get) => {
     markDirty(projectId, path) {
       const key = pathKey(path);
       patch(projectId, (p) => {
-        if (p.drafts.has(key) || !p.editing.has(key)) return {};
+        if (p.drafts.has(key) || !p.editing.has(key) || imageMime(path)) return {};
         const mtime = pathKey(p.open ?? "") === key && p.file?.status === "loaded" ? p.file.mtime : 0;
         const drafts = new Map(p.drafts);
         drafts.set(key, { state: null, mtime, path });
@@ -342,6 +381,8 @@ export const useFiles = create<FilesState>((set, get) => {
       const key = pathKey(path);
       const p = get().byProject.get(projectId);
       if (!p || pathKey(p.open ?? "") !== key || p.file?.status !== "loaded") return false;
+      // Image files are never written from Veal (plan-25); Rust refuses them too.
+      if (imageMime(path)) return false;
       // Never write a lossy rendering back over the original bytes (plan-16).
       if (p.file.lossy) return false;
       const { crlf, bom, mtime } = p.file;
@@ -432,13 +473,22 @@ export const useFiles = create<FilesState>((set, get) => {
         set({ edit: null });
         return true;
       }
+      // A draft moved to an image name could never be saved (plan-25).
+      if (imageMime(name) && get().byProject.get(projectId)?.drafts.has(pathKey(path))) {
+        toast("Save or discard your edits first");
+        return false;
+      }
       try {
         const parent = parentPath(path);
         own(path, ...(parent ? [joinPath(parent, name)] : []));
         const to = await fs.rename(path, name);
         set({ edit: null });
+        const openBefore = get().byProject.get(projectId)?.open ?? null;
         patch(projectId, (p) => rekeyProject(p, path, to));
         if (parent) list(projectId, parent);
+        // The open file crossed the text/image line: the other viewer takes over.
+        const openAfter = get().byProject.get(projectId)?.open ?? null;
+        if (openBefore && openAfter && !imageMime(openBefore) !== !imageMime(openAfter)) read(projectId, openAfter);
         return true;
       } catch (e) {
         toast(String(e));
