@@ -1284,7 +1284,7 @@ mod tests {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = "@echo off\r\necho FAKE-AGENT [%*]\r\n:loop\r\nset \"line=\"\r\nset /p \"line=fake> \"\r\nif \"%line%\"==\"quit\" exit /b 7\r\necho got [%line%]\r\ngoto loop\r\n";
-        for kind in ["claude", "codex", "kimi"] {
+        for kind in ["claude", "codex", "gemini", "kimi"] {
             std::fs::write(bin.join(format!("{kind}.cmd")), script).unwrap();
         }
         Fake { dir }
@@ -1531,13 +1531,19 @@ mod tests {
         let (_, mode, flags, _) = started(agent.req(msg("free", "claude", Some(protocol::Level::Bypass))).await);
         assert_eq!((mode, flags.clone()), (protocol::Level::Bypass, vec!["--dangerously-skip-permissions".to_string()]));
         screen_until(&mut agent, "free", "FAKE-AGENT [--dangerously-skip-permissions --extra]").await;
+        // A hook says the lead runs at default: plan, the strictest, is still allowed.
+        assert_eq!(agent.req(ClientMsg::Hook { state: None, mode: Some(protocol::Level::Default) }).await, Ok(ReplyBody::Ok));
+        let (_, mode, flags, _) = started(agent.req(msg("reader", "claude", Some(protocol::Level::Plan))).await);
+        assert_eq!((mode, flags), (protocol::Level::Plan, vec!["--permission-mode".to_string(), "plan".into()]));
+        // A kind with no read-only flag is refused plan, not started able to edit.
+        let err = agent.req(msg("nope", "gemini", Some(protocol::Level::Plan))).await.unwrap_err();
+        assert!(err.contains("--permission-mode default"), "{err}");
         // A hook says the lead is in plan mode now: a looser child is refused.
         assert_eq!(agent.req(ClientMsg::Hook { state: None, mode: Some(protocol::Level::Plan) }).await, Ok(ReplyBody::Ok));
         assert_eq!(agent.req(msg("loose", "claude", Some(protocol::Level::AcceptEdits))).await, denied(DenyReason::Scope));
         let (_, mode, flags, _) = started(agent.req(msg("same", "claude", None)).await);
         assert_eq!((mode, flags), (protocol::Level::Plan, vec!["--permission-mode".to_string(), "plan".into()]));
-        let (_, mode, _, _) = started(agent.req(msg("strict", "claude", Some(protocol::Level::Default))).await);
-        assert_eq!(mode, protocol::Level::Default);
+        assert_eq!(agent.req(msg("asks", "claude", Some(protocol::Level::Default))).await, denied(DenyReason::Scope), "default is looser than plan");
         // Arguments cmd would read as syntax are refused.
         let bad = ClientMsg::AgentStart {
             name: protocol::Name::try_from("bad".to_string()).unwrap(),

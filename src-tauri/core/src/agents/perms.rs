@@ -1,7 +1,9 @@
 //! Inheriting the permission mode (plan-21 section 8). A child agent runs no
 //! looser than the agent that started it: the parent's command line gives a
 //! level, and the level gives the child kind's flags. A level the child kind
-//! cannot express falls back to a stricter one, never a looser one.
+//! cannot express falls back to a stricter one, never a looser one; `plan`,
+//! the strictest, has nowhere to fall back to, so a kind with no read-only
+//! flag cannot be started at it.
 //!
 //! The spellings are checked against each installed kind's `--help` before
 //! a release (`scripts/check-agent-flags.mjs`, which reads `FLAG_TABLE`).
@@ -127,19 +129,20 @@ pub fn level_of(kind: &str, cmd: &[String]) -> Level {
 }
 
 /// The flags that give `kind` `level`, or the nearest stricter level it can
-/// say, with the level actually used. `default` is always sayable: no flags.
-pub fn flags_for(kind: &str, level: Level) -> (Level, Vec<String>) {
-    const ORDER: [Level; 4] = [Level::Bypass, Level::AcceptEdits, Level::Plan, Level::Default];
+/// say, with the level actually used. `default` is always sayable (no flags),
+/// so this is `None` only for `plan` on a kind with no read-only flag.
+pub fn flags_for(kind: &str, level: Level) -> Option<(Level, Vec<String>)> {
+    const ORDER: [Level; 4] = [Level::Bypass, Level::AcceptEdits, Level::Default, Level::Plan];
     let writes = of(kind).map_or(&[][..], |k| k.writes);
     for l in ORDER.into_iter().filter(|l| *l >= level) {
         if l == Level::Default {
-            return (Level::Default, Vec::new());
+            return Some((Level::Default, Vec::new()));
         }
         if let Some((_, flags)) = writes.iter().find(|(w, _)| *w == l) {
-            return (l, flags.iter().map(|s| s.to_string()).collect());
+            return Some((l, flags.iter().map(|s| s.to_string()).collect()));
         }
     }
-    (Level::Default, Vec::new())
+    None
 }
 
 /// The table as JSON, for `scripts/check-agent-flags.mjs`: each kind with
@@ -193,33 +196,43 @@ mod tests {
     }
 
     /// The whole matrix: every level for every kind gives that level's flags,
-    /// or a stricter level's, never a looser one.
+    /// or a stricter level's, never a looser one; only `plan` can be unsayable.
     #[test]
     fn every_level_for_every_kind() {
-        let levels = [Level::Bypass, Level::AcceptEdits, Level::Plan, Level::Default];
+        let levels = [Level::Bypass, Level::AcceptEdits, Level::Default, Level::Plan];
         for kind in AGENTS {
             for level in levels {
-                let (used, flags) = flags_for(kind, level);
+                let Some((used, flags)) = flags_for(kind, level) else {
+                    assert_eq!(level, Level::Plan, "{kind} {level:?}");
+                    continue;
+                };
                 assert!(used >= level, "{kind} {level:?} -> {used:?}");
                 assert_eq!(flags.is_empty(), used == Level::Default, "{kind} {level:?}");
             }
         }
-        assert_eq!(flags_for("claude", Level::Bypass), (Level::Bypass, cmd("--dangerously-skip-permissions")));
-        assert_eq!(flags_for("claude", Level::Plan), (Level::Plan, cmd("--permission-mode plan")));
-        assert_eq!(flags_for("codex", Level::AcceptEdits), (Level::AcceptEdits, cmd("--ask-for-approval on-request")));
-        assert_eq!(flags_for("codex", Level::Plan), (Level::Plan, cmd("--sandbox read-only")));
-        assert_eq!(flags_for("claude", Level::Default), (Level::Default, vec![]));
+        assert_eq!(flags_for("claude", Level::Bypass), Some((Level::Bypass, cmd("--dangerously-skip-permissions"))));
+        assert_eq!(flags_for("claude", Level::Plan), Some((Level::Plan, cmd("--permission-mode plan"))));
+        assert_eq!(flags_for("codex", Level::AcceptEdits), Some((Level::AcceptEdits, cmd("--ask-for-approval on-request"))));
+        assert_eq!(flags_for("codex", Level::Plan), Some((Level::Plan, cmd("--sandbox read-only"))));
+        assert_eq!(flags_for("claude", Level::Default), Some((Level::Default, vec![])));
     }
 
     #[test]
     fn a_level_a_kind_cannot_say_goes_stricter() {
-        // gemini has no plan flag: plan becomes default.
-        assert_eq!(flags_for("gemini", Level::Plan), (Level::Default, vec![]));
-        // aider has only bypass: accept-edits skips plan (none) to default.
-        assert_eq!(flags_for("aider", Level::AcceptEdits), (Level::Default, vec![]));
-        assert_eq!(flags_for("aider", Level::Bypass), (Level::Bypass, cmd("--yes-always")));
-        assert_eq!(flags_for("opencode", Level::Bypass), (Level::Bypass, cmd("--auto")));
-        assert_eq!(flags_for("opencode", Level::AcceptEdits), (Level::Default, vec![]));
+        // aider has only bypass: accept-edits goes to default.
+        assert_eq!(flags_for("aider", Level::AcceptEdits), Some((Level::Default, vec![])));
+        assert_eq!(flags_for("aider", Level::Bypass), Some((Level::Bypass, cmd("--yes-always"))));
+        assert_eq!(flags_for("opencode", Level::Bypass), Some((Level::Bypass, cmd("--auto"))));
+        assert_eq!(flags_for("opencode", Level::AcceptEdits), Some((Level::Default, vec![])));
+    }
+
+    #[test]
+    fn plan_has_no_fallback() {
+        // default is looser than plan, so a kind with no read-only flag has
+        // nothing to fall back to.
+        for kind in ["gemini", "aider", "copilot", "amp", "goose", "opencode", "nope"] {
+            assert_eq!(flags_for(kind, Level::Plan), None, "{kind}");
+        }
     }
 
     #[test]

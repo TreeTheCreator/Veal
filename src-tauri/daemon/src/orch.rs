@@ -406,7 +406,15 @@ impl State {
             (Some(m), _) => m,
             (None, own) => own.unwrap_or(Level::Default),
         };
-        let (mode, flags) = perms::flags_for(&kind, want);
+        // `plan` is the strictest level, so a kind with no read-only flag has
+        // nothing to fall back to: refuse rather than start it able to edit.
+        let Some((mode, flags)) = perms::flags_for(&kind, want) else {
+            return Err(if r.permission_mode.is_some() && own.is_none_or(|o| o <= Level::Default) {
+                format!("{kind} has no read-only mode Veal knows; start it with --permission-mode default")
+            } else {
+                format!("{kind} has no read-only mode Veal knows, and this pane may start agents only in plan mode")
+            });
+        };
 
         let launch = parent.as_deref().and_then(|k| self.orch.launch.lock().unwrap().get(k).cloned()).unwrap_or_else(Launch::plain);
         let mut cwd = r.cwd.clone().unwrap_or_else(|| launch.cwd.clone());
