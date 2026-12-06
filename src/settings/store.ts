@@ -36,7 +36,7 @@ interface SettingsState {
   agentsMayStart: boolean;
   /** Plan-22: a desktop notification when an agent waits for the user or finishes. */
   notifyAgents: boolean;
-  /** Plan-24: agent panes show the compose bar unless the pane hid it. */
+  /** Plan-24: agent panes show the compose bar unless the pane hid it. Off by default: Claude Code now pins its own prompt box. */
   composeBar: boolean;
   /** Loads every key; returns the raw map so the caller can read `layout` too. */
   load(): Promise<Record<string, string>>;
@@ -83,7 +83,7 @@ export const useSettings = create<SettingsState>((set) => ({
   closeWithAgents: "ask",
   agentsMayStart: false,
   notifyAgents: true,
-  composeBar: true,
+  composeBar: false,
 
   async load() {
     const all = await db.settingsGetAll();
@@ -105,7 +105,7 @@ export const useSettings = create<SettingsState>((set) => ({
       closeWithAgents: isCloseWithAgents(all.close_with_agents) ? all.close_with_agents : "ask",
       agentsMayStart: all.agents_may_start === "1",
       notifyAgents: all.notify_agents !== "0",
-      composeBar: all.compose_bar !== "0",
+      composeBar: all.compose_bar === "1",
     });
     return all;
   },
