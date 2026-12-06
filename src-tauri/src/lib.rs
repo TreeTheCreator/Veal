@@ -368,6 +368,18 @@ fn fs_read(db: State<'_, Db>, path: String) -> Result<fs::FileText, String> {
     fs::read(&fs::confine(&db, &path)?)
 }
 
+// An image's bytes reach JS as an ArrayBuffer over the ipc protocol, like
+// `pty_read`; the viewer wraps them in a Blob for an <img> (plan-25).
+#[tauri::command(async)]
+fn fs_read_image(db: State<'_, Db>, path: String) -> Result<Response, String> {
+    fs::read_image(&fs::confine(&db, &path)?).map(Response::new)
+}
+
+#[tauri::command(async)]
+fn fs_stat(db: State<'_, Db>, path: String) -> Result<fs::Stat, String> {
+    fs::stat(&fs::confine(&db, &path)?)
+}
+
 #[tauri::command(async)]
 fn fs_write(
     db: State<'_, Db>,
@@ -580,6 +592,8 @@ pub fn run() {
             path_kind,
             fs_list,
             fs_read,
+            fs_read_image,
+            fs_stat,
             fs_write,
             fs_create,
             fs_rename,

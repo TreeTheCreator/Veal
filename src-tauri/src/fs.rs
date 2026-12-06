@@ -1,6 +1,6 @@
 //! Filesystem access for the Files view: list one directory, read one file,
 //! write one file back (plan-06), create / rename / delete an entry
-//! (plan-09). Own commands rather than `tauri-plugin-fs` for the same
+//! (plan-09), read an image's bytes (plan-25). Own commands rather than `tauri-plugin-fs` for the same
 //! reason `db.rs` is not `tauri-plugin-sql` — a handful of calls do not
 //! need a scoped plugin.
 //!
@@ -38,6 +38,12 @@ pub struct FileText {
     /// True when the bytes were not valid UTF-8 and `text` holds U+FFFD
     /// replacements (plan-16): shown, never written back.
     pub lossy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Stat {
+    pub size: u64,
+    pub mtime: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -89,6 +95,11 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
 /// UTF-8 (lossily decoded, BOM stripped). Errors: `too large: N bytes`,
 /// `binary`, or the io error.
 pub fn read(path: &Path) -> Result<FileText, String> {
+    // Raster images go through `read_image` (plan-25). SVG is text: the
+    // viewer shows it as a picture, and as this text when Source is on.
+    if is_raster(path) {
+        return Err("image".into());
+    }
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let size = meta.len();
     let mtime = mtime_ms(&meta);
@@ -111,6 +122,66 @@ pub fn read(path: &Path) -> Result<FileText, String> {
         text.drain(..BOM.len());
     }
     Ok(FileText { text, size, mtime, bom, lossy })
+}
+
+// ---- images (plan-25) ----
+
+/// Images above this are reported by size, not read.
+pub const IMAGE_CAP: u64 = 32 * 1024 * 1024;
+/// Raster images whose header claims more pixels than this are refused:
+/// about 256 MB once WebView2 decodes them to RGBA.
+pub const PIXEL_CAP: u64 = 64_000_000;
+
+/// The mime type the viewer shows a file as, by extension (case-insensitive),
+/// or `None` when it is not an image. A name with no stem (`.png`) is not an
+/// image. Mirrored in src/files/image.ts.
+pub fn image_mime(path: &Path) -> Option<&'static str> {
+    // `Path::extension` already treats `.png` as a stem with no extension.
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    })
+}
+
+/// An image other than SVG: never text, so never read as text or written.
+pub fn is_raster(path: &Path) -> bool {
+    image_mime(path).is_some_and(|m| m != "image/svg+xml")
+}
+
+/// An image's bytes, for an `<img>` in the webview. Errors: `not an image`,
+/// `too large: N bytes`, `too many pixels: W x H`, or the io error. A header
+/// that cannot be parsed is not an error here: the webview's decode reports it.
+pub fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    let mime = image_mime(path).ok_or("not an image")?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = meta.len();
+    if size > IMAGE_CAP {
+        return Err(format!("too large: {size} bytes"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // SVG is rasterised at the size it is displayed, so only raster headers are checked.
+    if mime != "image/svg+xml" {
+        if let Ok(dim) = imagesize::blob_size(&bytes) {
+            if dim.width as u64 * dim.height as u64 > PIXEL_CAP {
+                return Err(format!("too many pixels: {} x {}", dim.width, dim.height));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Size and mtime without reading: the watcher's re-read of an open image
+/// skips the bytes when neither changed.
+pub fn stat(path: &Path) -> Result<Stat, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Stat { size: meta.len(), mtime: mtime_ms(&meta) })
 }
 
 /// Hidden / system / archive etc. on Windows (plan-13): the rename below
@@ -148,6 +219,11 @@ pub fn write(
     bom: bool,
     expected_mtime: Option<u64>,
 ) -> Result<Written, String> {
+    // Raster images are never written from the editor (plan-25), Overwrite
+    // included. SVG is text and is saved from its Source view.
+    if is_raster(path) {
+        return Err("image files are not written from Veal".into());
+    }
     let before = match std::fs::metadata(path) {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -622,5 +698,120 @@ mod tests {
         assert!(confine(&db, inside.path().join("f.txt").to_str().unwrap()).is_ok());
         let err = confine(&db, outside.path().join("f.txt").to_str().unwrap()).unwrap_err();
         assert!(err.starts_with("outside pinned projects: "));
+    }
+
+    // ---- images (plan-25) ----
+
+    /// A valid 1x1 transparent PNG.
+    const PNG_1X1: [u8; 67] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
+        0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// A PNG signature and an IHDR claiming `w` x `h` (CRC not checked by the header probe).
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut b = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    #[test]
+    fn image_mime_by_extension() {
+        let cases = [
+            ("a.PNG", Some("image/png")),
+            ("a.png", Some("image/png")),
+            ("a.jpg", Some("image/jpeg")),
+            ("a.jpeg", Some("image/jpeg")),
+            ("a.gif", Some("image/gif")),
+            ("a.webp", Some("image/webp")),
+            ("a.bmp", Some("image/bmp")),
+            ("a.ico", Some("image/x-icon")),
+            ("a.svg", Some("image/svg+xml")),
+            ("a.svgz", None),
+            ("a.tiff", None),
+            ("a.png.txt", None),
+            (".png", None),
+            ("png", None),
+        ];
+        for (name, want) in cases {
+            assert_eq!(image_mime(Path::new(name)), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn read_image_returns_bytes_and_enforces_caps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = tmp.path().join("dot.png");
+        fs::write(&png, PNG_1X1).unwrap();
+        assert_eq!(read_image(&png).unwrap(), PNG_1X1);
+
+        let big = tmp.path().join("big.png");
+        fs::File::create(&big).unwrap().set_len(IMAGE_CAP + 1).unwrap();
+        assert_eq!(read_image(&big).unwrap_err(), format!("too large: {} bytes", IMAGE_CAP + 1));
+
+        let huge = tmp.path().join("huge.png");
+        fs::write(&huge, png_header(10_000, 10_000)).unwrap();
+        assert_eq!(read_image(&huge).unwrap_err(), "too many pixels: 10000 x 10000");
+        let ok = tmp.path().join("ok.png");
+        fs::write(&ok, png_header(8000, 8000)).unwrap();
+        assert!(read_image(&ok).is_ok(), "64 megapixels is the cap, inclusive");
+
+        let corrupt = tmp.path().join("corrupt.png");
+        fs::write(&corrupt, b"not a png at all").unwrap();
+        assert_eq!(read_image(&corrupt).unwrap(), b"not a png at all", "decoding is the webview's job");
+
+        let svg = tmp.path().join("a.svg");
+        fs::write(&svg, "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        assert!(read_image(&svg).is_ok());
+
+        let txt = tmp.path().join("a.txt");
+        fs::write(&txt, "x").unwrap();
+        assert_eq!(read_image(&txt).unwrap_err(), "not an image");
+        assert!(read_image(&tmp.path().join("missing.png")).is_err());
+    }
+
+    #[test]
+    fn raster_images_are_never_read_as_text_or_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = tmp.path().join("x.png");
+        fs::write(&png, PNG_1X1).unwrap();
+        let svg = tmp.path().join("x.svg");
+        fs::write(&svg, "<svg/>").unwrap();
+        assert_eq!(read(&png).unwrap_err(), "image");
+        // SVG is text: its Source view reads and saves it like any other file.
+        assert_eq!(read(&svg).unwrap().text, "<svg/>");
+        let mtime = stat(&svg).unwrap().mtime;
+        write(&svg, "<svg width='1'/>", false, false, Some(mtime)).unwrap();
+        assert_eq!(fs::read_to_string(&svg).unwrap(), "<svg width='1'/>");
+
+        for (path, bytes) in [(&png, &PNG_1X1[..])] {
+            let mtime = stat(path).unwrap().mtime;
+            for expected in [None, Some(mtime)] {
+                assert_eq!(
+                    write(path, "text", false, false, expected).unwrap_err(),
+                    "image files are not written from Veal"
+                );
+            }
+            assert_eq!(fs::read(path).unwrap(), bytes, "untouched");
+        }
+        let names = names(&list(tmp.path()).unwrap()).join(",");
+        assert!(!names.contains(TMP_SUFFIX), "{names}");
+        assert_eq!(write(&tmp.path().join("new.PNG"), "x", false, false, None).unwrap_err(), "image files are not written from Veal");
+        assert!(!tmp.path().join("new.PNG").exists());
+        assert!(is_raster(Path::new("a.png")) && !is_raster(Path::new("a.svg")) && !is_raster(Path::new("a.txt")));
+    }
+
+    #[test]
+    fn stat_matches_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.png");
+        fs::write(&p, PNG_1X1).unwrap();
+        let meta = fs::metadata(&p).unwrap();
+        assert_eq!(stat(&p).unwrap(), Stat { size: 67, mtime: mtime_ms(&meta) });
+        assert!(stat(&tmp.path().join("gone.png")).is_err());
     }
 }

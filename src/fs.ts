@@ -21,6 +21,12 @@ export interface FileText {
   lossy: boolean;
 }
 
+/** Size and mtime only; the watcher's re-read of an open image compares these first (plan-25). */
+export interface Stat {
+  size: number;
+  mtime: number;
+}
+
 export interface Written {
   size: number;
   mtime: number;
@@ -36,6 +42,9 @@ export interface WriteOptions {
 export const fs = {
   list: (dir: string) => invoke<Entry[]>("fs_list", { dir }),
   read: (path: string) => invoke<FileText>("fs_read", { path }),
+  /** An image's raw bytes (plan-25); errors `too large: N bytes`, `too many pixels: W x H`. */
+  readImage: (path: string) => invoke<ArrayBuffer>("fs_read_image", { path }),
+  stat: (path: string) => invoke<Stat>("fs_stat", { path }),
   write: (path: string, text: string, o: WriteOptions) =>
     invoke<Written>("fs_write", { path, text, crlf: o.crlf, bom: o.bom, expectedMtime: o.expectedMtime }),
   /** Resolves to the new entry's path. */

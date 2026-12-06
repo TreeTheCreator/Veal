@@ -6,6 +6,7 @@
 // folder above it, carries the agent dot (files/activity.ts).
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { Icon } from "../Icon";
+import { imageMime } from "../files/image";
 import { validateName, stemLength } from "../files/names";
 import type { Lit } from "../files/activity";
 import type { TreeEdit } from "../files/store";
@@ -167,7 +168,7 @@ export function FileTree({
                 onContextMenu={(e) => onMenu(e, row)}
               >
                 <span className={`tw${row.expanded && row.state === "loading" ? " busy" : ""}`}>{isDir ? "▼" : ""}</span>
-                <Icon name={isDir ? "folder" : "file"} size={14} />
+                <Icon name={isDir ? "folder" : imageMime(row.name) ? "image" : "file"} size={14} />
                 {renaming ? (
                   <InlineInput className="rename" initial={row.name} validate={validateName} selectTo={stemLength} onCommit={onCommit} onCancel={onCancelEdit} />
                 ) : (
