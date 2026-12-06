@@ -1,6 +1,7 @@
 // Thin wrapper over the Review commands (src-tauri/src/review.rs, plan-23),
 // mirroring fs.ts.
 import { invoke } from "@tauri-apps/api/core";
+import { agentPrompt } from "../agents/api";
 
 /** One changed file, against the base. */
 export interface Changed {
@@ -34,5 +35,5 @@ export const review = {
   /** Resolves to the new commit's short hash. */
   commit: (root: string, message: string) => invoke<string>("review_commit", { root, message }),
   /** Types `text` into the agent in session `key` and submits it (the daemon's `agent_prompt`). */
-  prompt: (key: string, text: string) => invoke<void>("agent_prompt", { key, text }),
+  prompt: agentPrompt,
 };

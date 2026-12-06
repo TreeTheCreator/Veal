@@ -1073,6 +1073,20 @@ mod tests {
         state.registry.kill_all();
     }
 
+    /// plan-24: the prompt rate limit is for agents; the user's prompts all go through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_is_not_rate_limited_on_prompts() {
+        let state = test_state();
+        let (mut user, _agent, _) = two_panes(&state).await;
+        for i in 0..orch::PROMPTS_PER_MIN + 2 {
+            let msg = ClientMsg::AgentPrompt { target: target(K2), text: "hi".into(), submit: true };
+            // Past the limit every time: K2 is a plain shell, so nothing to prompt.
+            let err = user.req(msg).await.unwrap_err();
+            assert!(err.contains("no agent is running there"), "prompt {i}: {err}");
+        }
+        state.registry.kill_all();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_reads_its_own_pane_and_no_other() {
         let state = test_state();

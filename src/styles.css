@@ -329,3 +329,18 @@ input, select { font: inherit; color: var(--text); background: var(--bg-sunk); b
 .rv-draft { display: grid; gap: 6px; }
 .rv-draft .row { display: flex; justify-content: flex-end; gap: 6px; }
 .rv-draft .btn { padding: 3px 10px; font-size: 12px; }
+
+/* ---------- Compose bar (plan-24) ---------- */
+/* Pinned under the terminal, above any footer; the same strip as .pane-footer. */
+.pane-compose { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 8px 10px; border-top: 1px solid var(--line); background: var(--panel); }
+.compose-row { display: flex; gap: 6px; align-items: flex-end; min-width: 0; }
+.pane-compose textarea { flex: 1; min-width: 0; resize: none; overflow-y: auto; background: var(--bg-sunk); color: var(--text); border: 1px solid var(--line-strong); border-radius: 6px; padding: 5px 9px; font: 12.5px/1.45 var(--mono); outline: none; }
+.pane-compose textarea::placeholder { color: var(--muted); }
+.pane.agent .pane-compose textarea:focus { border-color: var(--agent); box-shadow: 0 0 0 3px var(--agent-soft); }
+.pane.shell .pane-compose textarea:focus { border-color: var(--shell); box-shadow: 0 0 0 3px var(--shell-soft); }
+.compose-send { height: 30px; flex: 0 0 auto; justify-content: center; font-size: 12.5px; }
+.compose-send.narrow { width: 30px; padding: 0; }
+.compose-icon { width: 30px; height: 30px; flex: 0 0 auto; border-radius: 6px; color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; }
+.compose-icon.close { font-size: 18px; line-height: 1; }
+.compose-icon:hover { background: var(--panel-2); color: var(--text); }
+.compose-hint { font-family: var(--mono); font-size: 12px; color: var(--warn); }
