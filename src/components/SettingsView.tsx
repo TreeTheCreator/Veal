@@ -37,6 +37,7 @@ export function SettingsView() {
         <span className="grow" />
         <span className="hint">Saved to veal.db</span>
       </div>
+      <div className="settings-scroll">
       <div className="sheet">
         <div className="srow">
           <div className="lbl"><b>Appearance</b><span>Follows the OS unless set here</span></div>
@@ -94,6 +95,7 @@ export function SettingsView() {
             <input type="checkbox" checked={restoreLayout} onChange={(e) => setRestoreLayout(e.target.checked)} /> Enabled
           </label>
         </div>
+      </div>
       </div>
     </>
   );

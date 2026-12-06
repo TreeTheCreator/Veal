@@ -237,7 +237,9 @@ svg.i { flex: 0 0 auto; }
 .viewer-head .zoom-label { min-width: 58px; justify-content: center; font-variant-numeric: tabular-nums; }
 
 /* ---------- Settings sheet ---------- */
-.settings-view .sheet { max-width: 580px; margin: 8px 24px; display: grid; }
+/* The rows scroll under the toolbar, so none is cut off in a short window. */
+.settings-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.settings-view .sheet { max-width: 580px; margin: 8px 24px 24px; display: grid; }
 .srow { display: grid; grid-template-columns: 210px 1fr; gap: 16px; align-items: center; padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .srow .lbl b { display: block; font-weight: 500; color: var(--text); }
 .srow .lbl span { color: var(--muted); font-size: 12px; }
