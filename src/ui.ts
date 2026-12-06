@@ -2,6 +2,7 @@
 // `settings` table so a restart — including the dev loop's reload when a
 // file of the running app itself is saved — comes back to the same view.
 import { create } from "zustand";
+import { isComposeShortcut } from "./compose/model";
 import { db } from "./db";
 
 export type View = "terminal" | "files" | "tasks" | "review" | "settings";
@@ -24,7 +25,7 @@ export function viewForShortcut(e: KeyboardEvent): View | null {
   return isViewShortcut(e) ? TAB_VIEWS[Number(e.key) - 1] : null;
 }
 
-export type TerminalKeyAction = "copy" | "paste" | "newline" | "view" | "pass";
+export type TerminalKeyAction = "copy" | "paste" | "newline" | "view" | "compose" | "pass";
 
 /**
  * What Shift+Enter and Ctrl+Enter send: ESC CR, the bytes of Alt+Enter, which
@@ -46,11 +47,12 @@ export const IMAGE_PASTE_SEQUENCE = "\x1bv";
  * does) instead of sending ^C; Ctrl+V or Ctrl+Shift+V pastes (xterm alone
  * would send ^V, which is how dictation apps' synthetic Ctrl+V got lost);
  * Shift+Enter or Ctrl+Enter sends NEWLINE_SEQUENCE; a view shortcut goes to
- * the window; the rest, including Ctrl+C with nothing selected, reaches the
- * shell.
+ * the window; Ctrl+Shift+E goes to the pane's compose bar (plan-24); the
+ * rest, including Ctrl+C with nothing selected, reaches the shell.
  */
 export function terminalKeyAction(e: KeyboardEvent, hasSelection: boolean): TerminalKeyAction {
   if (isViewShortcut(e)) return "view";
+  if (isComposeShortcut(e)) return "compose";
   if (hasSelection && e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "c") return "copy";
   if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "v") return "paste";
   if (e.key === "Enter" && (e.shiftKey || e.ctrlKey) && !e.altKey && !e.metaKey) return "newline";

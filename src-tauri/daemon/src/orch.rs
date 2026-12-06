@@ -492,8 +492,9 @@ impl State {
 
     /// `agent_prompt`: the text now, and the CR that submits it `submit_gap`
     /// later as its own write.
-    /// The setting gates agents only: the user prompting an agent from the
-    /// window (plan-23's Review view) is not agents driving agents.
+    /// The setting and the rate limit gate agents only: the user prompting an
+    /// agent from the window (plan-23's Review view, plan-24's compose bar) is
+    /// not agents driving agents.
     pub(crate) fn agent_prompt(self: &Arc<Self>, caller: &Caller, target: &Target, text: String, submit: bool, done: Done) {
         if !self.may_start() && !matches!(caller, Caller::User) {
             return done(deny(DenyReason::Disabled));
@@ -505,7 +506,12 @@ impl State {
         if matches!(caller, Caller::Agent(me) if *me == key) {
             return done(deny(DenyReason::Scope));
         }
-        if !self.orch.limits.allow(&caller_id(caller), "prompt", PROMPTS_PER_MIN, MINUTE, Instant::now()) {
+        // The limit is for agents driving agents. The user types every prompt
+        // by hand, across many panes (plan-24's compose bar), so it would get
+        // in the way.
+        if !matches!(caller, Caller::User)
+            && !self.orch.limits.allow(&caller_id(caller), "prompt", PROMPTS_PER_MIN, MINUTE, Instant::now())
+        {
             return done(deny(DenyReason::Rate));
         }
         let kind = self.orchestra.get(&key).and_then(|e| e.kind).or_else(|| self.registry.agent_for(&key));
