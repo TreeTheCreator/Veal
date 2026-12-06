@@ -169,9 +169,9 @@ impl State {
         env
     }
 
-    /// Tell every window about an orchestrated agent's row.
+    /// Tell every window about an agent's row: orchestrated or detected.
     pub(crate) fn announce(&self, key: &str, split: Option<Split>) {
-        if let Some(e) = self.orchestra.get(key).filter(|e| e.kind.is_some()) {
+        if let Some(e) = self.orchestra.get(key).filter(|e| e.agent_kind().is_some()) {
             self.broadcast(&DaemonMsg::AgentState { info: e.info(key), split });
         }
     }
@@ -240,6 +240,42 @@ impl State {
         self.broadcast(&DaemonMsg::Agent { key: key.to_string(), agent: kind });
     }
 
+    /// Process detection saw an agent come or go in session `key` (plan-22).
+    /// One the user typed gets a state like an orchestrated agent: it starts
+    /// at `starting`, and when it goes it reads `exited` once and the entry
+    /// is reset for the next agent in that shell. An orchestrated session
+    /// already follows its own program, so detection changes nothing there.
+    pub(crate) fn detected(&self, key: &str, agent: Option<String>) {
+        let Some(e) = self.orchestra.get(key) else { return };
+        if e.kind.is_some() || e.detected == agent {
+            return;
+        }
+        let fresh = |x: &mut Entry| {
+            x.hook = None;
+            x.quiet = false;
+            x.classified_at = 0;
+            x.prompted = None;
+        };
+        match agent {
+            Some(kind) => {
+                self.orchestra.update(key, |x| {
+                    fresh(x);
+                    x.detected = Some(kind);
+                    x.state = AgentStateKind::Starting;
+                });
+                self.announce(key, None);
+            }
+            None => {
+                self.set_state(key, AgentStateKind::Exited, false);
+                self.orchestra.update(key, |x| {
+                    fresh(x);
+                    x.detected = None;
+                    x.state = AgentStateKind::Starting;
+                });
+            }
+        }
+    }
+
     fn set_state(&self, key: &str, state: AgentStateKind, quiet: bool) {
         let mut changed = false;
         self.orchestra.update(key, |e| {
@@ -276,7 +312,7 @@ impl State {
     /// task 6). The screen is read only when output has moved on.
     pub(crate) fn tick(&self) {
         for (key, e) in self.orchestra.all() {
-            let Some(kind) = e.kind.as_deref() else { continue };
+            let Some(kind) = e.agent_kind() else { continue };
             if e.state == AgentStateKind::Exited {
                 continue;
             }
@@ -370,7 +406,15 @@ impl State {
             (Some(m), _) => m,
             (None, own) => own.unwrap_or(Level::Default),
         };
-        let (mode, flags) = perms::flags_for(&kind, want);
+        // `plan` is the strictest level, so a kind with no read-only flag has
+        // nothing to fall back to: refuse rather than start it able to edit.
+        let Some((mode, flags)) = perms::flags_for(&kind, want) else {
+            return Err(if r.permission_mode.is_some() && own.is_none_or(|o| o <= Level::Default) {
+                format!("{kind} has no read-only mode Veal knows; start it with --permission-mode default")
+            } else {
+                format!("{kind} has no read-only mode Veal knows, and this pane may start agents only in plan mode")
+            });
+        };
 
         let launch = parent.as_deref().and_then(|k| self.orch.launch.lock().unwrap().get(k).cloned()).unwrap_or_else(Launch::plain);
         let mut cwd = r.cwd.clone().unwrap_or_else(|| launch.cwd.clone());
@@ -448,8 +492,11 @@ impl State {
 
     /// `agent_prompt`: the text now, and the CR that submits it `submit_gap`
     /// later as its own write.
+    /// The setting and the rate limit gate agents only: the user prompting an
+    /// agent from the window (plan-23's Review view, plan-24's compose bar) is
+    /// not agents driving agents.
     pub(crate) fn agent_prompt(self: &Arc<Self>, caller: &Caller, target: &Target, text: String, submit: bool, done: Done) {
-        if !self.may_start() {
+        if !self.may_start() && !matches!(caller, Caller::User) {
             return done(deny(DenyReason::Disabled));
         }
         let key = match self.target(caller, target) {
@@ -459,7 +506,12 @@ impl State {
         if matches!(caller, Caller::Agent(me) if *me == key) {
             return done(deny(DenyReason::Scope));
         }
-        if !self.orch.limits.allow(&caller_id(caller), "prompt", PROMPTS_PER_MIN, MINUTE, Instant::now()) {
+        // The limit is for agents driving agents. The user types every prompt
+        // by hand, across many panes (plan-24's compose bar), so it would get
+        // in the way.
+        if !matches!(caller, Caller::User)
+            && !self.orch.limits.allow(&caller_id(caller), "prompt", PROMPTS_PER_MIN, MINUTE, Instant::now())
+        {
             return done(deny(DenyReason::Rate));
         }
         let kind = self.orchestra.get(&key).and_then(|e| e.kind).or_else(|| self.registry.agent_for(&key));
@@ -561,10 +613,10 @@ impl State {
     }
 
     /// `agent_list`: an agent's own children; for the user, every agent Veal
-    /// started.
+    /// started and every agent detected in a pane (plan-22).
     pub(crate) fn agent_list(&self, caller: &Caller) -> Vec<AgentInfo> {
         let rows = match caller {
-            Caller::User => self.orchestra.all().into_iter().filter(|(_, e)| e.kind.is_some()).collect(),
+            Caller::User => self.orchestra.all().into_iter().filter(|(_, e)| e.agent_kind().is_some()).collect(),
             Caller::Agent(me) => self.orchestra.children(me),
         };
         rows.into_iter().map(|(k, e)| e.info(&k)).collect()

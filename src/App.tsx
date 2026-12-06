@@ -13,6 +13,7 @@ import { DaemonMismatch } from "./components/DaemonMismatch";
 import { FilesView } from "./components/FilesView";
 import { NewTerminalButton } from "./components/NewTerminalButton";
 import { PaneLayout } from "./components/PaneLayout";
+import { ReviewView } from "./components/ReviewView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { TasksView } from "./components/TasksView";
@@ -179,6 +180,10 @@ export default function App() {
 
           <section className={`view${view === "tasks" ? " active" : ""}`} aria-hidden={view !== "tasks"}>
             <TasksView visible={view === "tasks"} />
+          </section>
+
+          <section className={`view${view === "review" ? " active" : ""}`} aria-hidden={view !== "review"}>
+            <ReviewView visible={view === "review"} />
           </section>
 
           <section className={`view settings-view${view === "settings" ? " active" : ""}`} aria-hidden={view !== "settings"}>

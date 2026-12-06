@@ -37,6 +37,8 @@ Names: a lowercase letter, then up to 31 of a-z 0-9 _ -.
   shows in `vl worktree list`.
 - The agent gets your permission mode or a stricter one
   (`--permission-mode plan` for read-only review). You cannot loosen it.
+  Loose to strict: bypass, accept-edits, default, plan. Only claude and
+  codex have a plan (read-only) mode; other kinds are refused it.
 - `--wait` on prompt waits for the agent to be idle or blocked; it exits 2
   on timeout. `blocked` means it is asking for permission: tell the user,
   or read its screen to see what it wants.

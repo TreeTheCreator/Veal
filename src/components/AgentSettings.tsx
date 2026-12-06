@@ -129,8 +129,37 @@ function SkillLineRow() {
 export function AgentSettings() {
   const agentsMayStart = useSettings((s) => s.agentsMayStart);
   const setAgentsMayStart = useSettings((s) => s.setAgentsMayStart);
+  const notifyAgents = useSettings((s) => s.notifyAgents);
+  const setNotifyAgents = useSettings((s) => s.setNotifyAgents);
+  const composeBar = useSettings((s) => s.composeBar);
+  const setComposeBar = useSettings((s) => s.setComposeBar);
   return (
     <>
+      <div className="srow wide">
+        <div className="lbl">
+          <b>Compose bar</b>
+          <span>
+            A text box pinned under each agent's terminal, so you can scroll back through its output while you type the next
+            prompt. Enter sends, Shift+Enter adds a line. Ctrl+Shift+E opens it in any pane, a shell's too. Off: no pane has
+            one, and Ctrl+Shift+E reaches the terminal.
+          </span>
+        </div>
+        <label>
+          <input type="checkbox" checked={composeBar} onChange={(e) => setComposeBar(e.target.checked)} /> Enabled
+        </label>
+      </div>
+      <div className="srow wide">
+        <div className="lbl">
+          <b>Notify when an agent needs you</b>
+          <span>
+            A Windows notification when an agent finishes or waits for an answer while you are looking elsewhere. Click it
+            to go to that pane.
+          </span>
+        </div>
+        <label>
+          <input type="checkbox" checked={notifyAgents} onChange={(e) => setNotifyAgents(e.target.checked)} /> Enabled
+        </label>
+      </div>
       <div className="srow wide">
         <div className="lbl">
           <b>Agents may start agents</b>

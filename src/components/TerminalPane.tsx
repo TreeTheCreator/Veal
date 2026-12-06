@@ -1,12 +1,16 @@
 // One xterm.js terminal bound to one PTY, with the pane chrome from the
-// mockup: status badge, project name, cwd, close. Positioned absolutely by
-// PaneLayout so it never remounts when the split tree changes shape.
+// mockup: status badge, project name, cwd, close, and the compose bar
+// (plan-24). Positioned absolutely by PaneLayout so it never remounts when the
+// split tree changes shape.
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
+import { agentPrompt } from "../agents/api";
+import { barVisible, shellPasteBytes, SUBMIT_GAP_MS } from "../compose/model";
+import { EMPTY, useCompose } from "../compose/store";
 import { onDaemonLost, openPty, type PtySession } from "../pty";
 import { createResizeScheduler } from "../resize";
 import type { PaneNode } from "../layout/tree";
@@ -14,11 +18,13 @@ import { basename, tilde } from "../paths";
 import { useLayout } from "../layout/store";
 import { badgeText, useAgents } from "../agents/store";
 import { labelFor } from "../agents/events";
+import { pillFor, useAgentStatus } from "../agents/status";
 import { panes } from "../layout/tree";
 import { projectForCwd, useProjects } from "../projects/store";
 import { shellForSpawn, useSettings } from "../settings/store";
 import { terminalTheme, useEffectiveMode } from "../theme";
-import { IMAGE_PASTE_SEQUENCE, NEWLINE_SEQUENCE, terminalKeyAction } from "../ui";
+import { IMAGE_PASTE_SEQUENCE, NEWLINE_SEQUENCE, terminalKeyAction, useUi } from "../ui";
+import { ComposeBar } from "./ComposeBar";
 
 // Fallback when the container has no layout yet at first fit().
 const DEFAULT_COLS = 120;
@@ -62,6 +68,67 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
   const savedParent = useAgents((s) => s.parentLabels.get(sessionKey));
   const parentKey = orchestrated?.parent ?? null;
   const startedBy = badgeText(orchestrated, savedParent ?? (parentKey ? labelFor(parentKey) : undefined));
+  // What the agent is doing (plan-22).
+  const status = useAgentStatus((s) => s.byKey.get(sessionKey));
+  const pill = pillFor(status, agent, exitCode);
+
+  // The compose bar (plan-24). `opened`: this mount's PTY is attached.
+  const [opened, setOpened] = useState(false);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const sessionRef = useRef<PtySession | null>(null);
+  const barRef = useRef<HTMLTextAreaElement>(null);
+  // Ctrl+Shift+E showed the bar: focus it once it has rendered.
+  const wantBarFocus = useRef(false);
+  const compose = useCompose((s) => s.byKey.get(sessionKey)) ?? EMPTY;
+  const composeSetting = useSettings((s) => s.composeBar);
+  const live = opened && !lost && !error && exitCode === undefined;
+  const showBar = barVisible(agent, compose.override, composeSetting, live);
+  const showToast = useUi((s) => s.showToast);
+
+  const toTerminal = () => {
+    useCompose.getState().setLastFocus(sessionKey, "term");
+    termRef.current?.focus();
+  };
+  // Ctrl+Shift+E in the terminal: show the bar if it's hidden, and go to it.
+  // Read by the key handler, which is attached once per terminal.
+  const toBarRef = useRef(() => {});
+  toBarRef.current = () => {
+    if (!live) return;
+    const c = useCompose.getState();
+    if (!showBar) c.setOverride(sessionKey, "shown");
+    c.setLastFocus(sessionKey, "bar");
+    if (barRef.current) barRef.current.focus();
+    else wantBarFocus.current = true;
+  };
+  useEffect(() => {
+    if (wantBarFocus.current && barRef.current) {
+      wantBarFocus.current = false;
+      barRef.current.focus();
+    }
+  });
+
+  // An agent's text goes through the daemon (bracketed paste or the kind's
+  // soft newline, then CR after its submit gap); a shell's is written here.
+  // Neither is xterm user input, so the view stays where the user scrolled.
+  const send = async (text: string) => {
+    try {
+      if (agent) {
+        await agentPrompt(sessionKey, text);
+      } else {
+        const session = sessionRef.current;
+        const term = termRef.current;
+        if (!session || !term) throw new Error("the shell is not running");
+        await session.write(shellPasteBytes(text, term.modes.bracketedPasteMode));
+        await new Promise((r) => setTimeout(r, SUBMIT_GAP_MS));
+        await session.write("\r");
+      }
+      // Typed on while it was sending: keep what's there now.
+      const c = useCompose.getState();
+      if ((c.byKey.get(sessionKey)?.draft ?? "") === text) c.setDraft(sessionKey, "");
+    } catch (e) {
+      showToast(`Not sent: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
 
   useEffect(() => {
     const host = hostRef.current;
@@ -101,6 +168,14 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
           // Keep it from xterm but let the browser's default paste run: the
           // textarea's `paste` event is xterm's paste path (bracketed paste).
           return false;
+        case "compose":
+          // The bar is switched off in Settings: the key is ^E for the shell.
+          if (!useSettings.getState().composeBar) return true;
+          if (e.type === "keydown") {
+            toBarRef.current();
+            e.preventDefault();
+          }
+          return false;
         case "newline":
           if (!agentRef.current) return true;
           if (e.type === "keydown") {
@@ -119,6 +194,15 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     term.loadAddon(new Unicode11Addon());
     term.unicode.activeVersion = "11";
     term.open(host);
+
+    // Plan-24: the bar's ↓ shows while the view is above the bottom, and the
+    // pane returns focus to whichever of terminal and bar had it last.
+    const updateScrolled = () => {
+      const b = term.buffer.active;
+      setScrolledUp(b.viewportY < b.baseY);
+    };
+    const onTermFocus = () => useCompose.getState().setLastFocus(sessionKey, "term");
+    term.textarea?.addEventListener("focus", onTermFocus);
 
     // A paste with an image and no text would paste nothing; send Alt+V's
     // bytes instead so an agent CLI reads the image off the clipboard.
@@ -151,9 +235,15 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     const offLost = onDaemonLost(() => {
       if (disposed) return;
       session = null;
+      sessionRef.current = null;
       setLost(true);
     });
-    const disposables: Array<() => void> = [() => host.removeEventListener("paste", onPaste, true)];
+    const disposables: Array<() => void> = [
+      () => host.removeEventListener("paste", onPaste, true),
+      () => term.textarea?.removeEventListener("focus", onTermFocus),
+      term.onScroll(updateScrolled).dispose,
+      term.onWriteParsed(updateScrolled).dispose,
+    ];
 
     // Wire input before spawning. ConPTY's conhost opens with a cursor-position
     // query (ESC [ 6 n) and stalls all output until the terminal answers it;
@@ -214,6 +304,8 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
           return;
         }
         session = s;
+        sessionRef.current = s;
+        setOpened(true);
         markRoot(false);
         for (const d of pendingInput.splice(0)) s.write(d).catch((e) => console.warn("pty_write", e));
         // The pane may have been resized while spawn was in flight.
@@ -245,6 +337,9 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
       disposables.forEach((d) => d());
       // Only detaches: the shell ends when the pane leaves the layout (sessions.ts).
       session?.detach().catch(() => {});
+      sessionRef.current = null;
+      setOpened(false);
+      setScrolledUp(false);
       term.dispose();
       termRef.current = null;
     };
@@ -257,9 +352,25 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
     if (term) term.options.theme = terminalTheme();
   }, [mode]);
 
+  // Focusing the pane returns to where its input was last (plan-24).
   useEffect(() => {
+    if (!focused) return;
+    const where = useCompose.getState().byKey.get(sessionKey)?.lastFocus;
+    if (where === "bar" && barRef.current) barRef.current.focus();
+    else termRef.current?.focus();
+  }, [focused, sessionKey]);
+
+  // The bar went away (hidden, or the agent ended) while it had the input.
+  useEffect(() => {
+    if (showBar) return;
+    const c = useCompose.getState();
+    if (c.byKey.get(sessionKey)?.lastFocus !== "bar") return;
+    c.setLastFocus(sessionKey, "term");
     if (focused) termRef.current?.focus();
-  }, [focused]);
+  }, [showBar, focused, sessionKey]);
+
+  // The pane closed: its draft goes with it.
+  useEffect(() => () => useCompose.getState().drop(sessionKey), [sessionKey]);
 
   return (
     <div
@@ -272,6 +383,11 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
         <span className={`badge ${accent}`} title={agent ? `${agent} running` : undefined}>
           {agent ?? "shell"}
         </span>
+        {pill && (
+          <span className={`agent-status ${pill.status}`} title={pill.title}>
+            {pill.label}
+          </span>
+        )}
         {startedBy && (
           <button
             className="badge started"
@@ -304,7 +420,26 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
           ×
         </button>
       </div>
-      <div className="pane-term" ref={hostRef} />
+      <div className="pane-term" ref={hostRef} onPointerDown={() => useCompose.getState().setLastFocus(sessionKey, "term")} />
+      {showBar && (
+        <ComposeBar
+          name={agent ?? "shell"}
+          draft={compose.draft}
+          status={agent ? status : undefined}
+          scrolledUp={scrolledUp}
+          textareaRef={barRef}
+          onDraft={(text) => useCompose.getState().setDraft(sessionKey, text)}
+          onSend={send}
+          onToTerminal={toTerminal}
+          onPage={(dir) => termRef.current?.scrollPages(dir)}
+          onBottom={() => termRef.current?.scrollToBottom()}
+          onHide={() => {
+            useCompose.getState().setOverride(sessionKey, "hidden");
+            toTerminal();
+          }}
+          onFocusBar={() => useCompose.getState().setLastFocus(sessionKey, "bar")}
+        />
+      )}
       {lost ? (
         <div className="pane-footer error">
           background service stopped{" "}

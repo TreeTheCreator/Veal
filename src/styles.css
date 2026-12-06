@@ -223,9 +223,23 @@ svg.i { flex: 0 0 auto; }
 .code { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .code .cm-editor { flex: 1; min-height: 0; }
 .code .cm-activeLine { background: color-mix(in srgb, var(--panel) 40%, transparent); }
+/* Image viewer (plan-25): a scrolling stage, a canvas sized to the zoomed image plus padding, the image centred in it over a checkerboard. */
+.image-stage { flex: 1; min-height: 0; overflow: auto; background: var(--bg); outline: none; }
+.image-stage.pannable { cursor: grab; }
+.image-stage.dragging { cursor: grabbing; user-select: none; }
+.image-canvas { display: grid; place-items: center; }
+.image-frame { background-color: color-mix(in srgb, var(--text) 7%, var(--bg)); background-image: conic-gradient(color-mix(in srgb, var(--text) 16%, var(--bg)) 25%, transparent 0 50%, color-mix(in srgb, var(--text) 16%, var(--bg)) 0 75%, transparent 0); background-size: 16px 16px; box-shadow: 0 0 0 1px var(--line); }
+.image-frame img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.image-frame.pixelated img { image-rendering: pixelated; }
+.viewer-head .zoom-group { display: inline-flex; align-items: center; gap: 2px; }
+.viewer-head .zoom-group .btn { padding: 3px 8px; }
+.viewer-head .zoom-group .btn.on { background: var(--sel); border-color: var(--line-strong); }
+.viewer-head .zoom-label { min-width: 58px; justify-content: center; font-variant-numeric: tabular-nums; }
 
 /* ---------- Settings sheet ---------- */
-.settings-view .sheet { max-width: 580px; margin: 8px 24px; display: grid; }
+/* The rows scroll under the toolbar, so none is cut off in a short window. */
+.settings-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.settings-view .sheet { max-width: 580px; margin: 8px 24px 24px; display: grid; }
 .srow { display: grid; grid-template-columns: 210px 1fr; gap: 16px; align-items: center; padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .srow .lbl b { display: block; font-weight: 500; color: var(--text); }
 .srow .lbl span { color: var(--muted); font-size: 12px; }
@@ -282,3 +296,65 @@ input, select { font: inherit; color: var(--text); background: var(--bg-sunk); b
 .update-card { position: fixed; right: 20px; bottom: 20px; width: 320px; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow); padding: 14px 16px; display: grid; gap: 6px; font-size: 12.5px; color: var(--text-2); z-index: 25; }
 .update-card b { color: var(--text); font-size: 13.5px; font-weight: 600; }
 .update-card .row { margin-top: 6px; }
+
+/* Plan-22: what an agent is doing, in its pane header and on its project's dot. */
+.agent-status { font-size: 11px; padding: 1px 7px; border-radius: 999px; white-space: nowrap; color: var(--muted); background: var(--panel-2); flex: 0 0 auto; }
+.agent-status.working { color: var(--agent); background: var(--agent-soft); animation: agent-pulse 1.6s ease-in-out infinite; }
+.agent-status.waiting { color: var(--bg); background: var(--warn); font-weight: 500; }
+.agent-status.done { color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, transparent); }
+.agent-status.error { color: var(--agent); background: var(--agent-soft); }
+.dot.live.working { animation: agent-pulse 1.6s ease-in-out infinite; }
+.dot.live.waiting { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 25%, transparent); }
+.dot.live.done { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+@keyframes agent-pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .agent-status.working, .dot.live.working { animation: none; } }
+/* ---------- Review view (plan-23) ---------- */
+.files.review { grid-template-columns: 300px 1fr; }
+.rv-target { font: inherit; font-family: var(--mono); color: var(--text); background: var(--panel-2); border: 1px solid var(--line-strong); border-radius: 6px; padding: 3px 6px; max-width: 280px; }
+.rv-add { color: var(--ok); }
+.rv-del { color: var(--agent); }
+.rv-files { flex: 1; min-height: 0; overflow: auto; padding: 10px 8px; font-family: var(--mono); font-size: 12.5px; }
+.rv-none { padding: 4px 8px; }
+.rv-file .nname { flex: 1 1 auto; min-width: 0; }
+.rv-file .chip { font-size: 10.5px; padding: 0 5px; }
+.rv-counts { flex: 0 0 auto; font-size: 11.5px; color: var(--muted); }
+.rv-st { flex: 0 0 14px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.rv-st-A, .rv-st-U { color: var(--ok); }
+.rv-st-D { color: var(--agent); }
+.rv-st-M, .rv-st-T { color: var(--warn); }
+.rv-commit { flex: 0 0 auto; display: grid; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+.rv-commit textarea, .rv-draft textarea { width: 100%; resize: vertical; font: inherit; font-family: var(--sans); font-size: 12.5px; color: var(--text); background: var(--bg-sunk); border: 1px solid var(--line-strong); border-radius: 6px; padding: 6px 8px; outline: none; }
+.rv-commit textarea:focus, .rv-draft textarea:focus { border-color: var(--accent); }
+.review-diff .cm-editor.cm-merge-b .cm-changedLine { background: color-mix(in srgb, var(--ok) 11%, transparent); }
+.review-diff .cm-editor .cm-deletedChunk { background: color-mix(in srgb, var(--agent) 11%, transparent); padding-left: 0; }
+.review-diff .cm-editor.cm-merge-b .cm-changedText { background: color-mix(in srgb, var(--ok) 28%, transparent); }
+.review-diff .cm-editor .cm-deletedChunk .cm-deletedText { background: color-mix(in srgb, var(--agent) 28%, transparent); }
+.review-diff .cm-editor .cm-changedLineGutter { background: var(--ok); }
+.review-diff .cm-editor .cm-deletedLineGutter { background: var(--agent); }
+.review-diff .cm-editor .cm-collapsedLines { color: var(--muted); background: var(--panel); font-family: var(--sans); font-size: 12px; }
+.review-diff .cm-content { cursor: pointer; }
+.review-diff .cm-lineNumbers .cm-gutterElement { cursor: pointer; }
+.review-diff .cm-lineNumbers .cm-gutterElement:hover { color: var(--accent); }
+.rv-note, .rv-draft { margin: 4px 16px 6px 0; padding: 7px 10px; border: 1px solid var(--line-strong); border-left: 3px solid var(--accent); border-radius: 6px; background: var(--panel); font-family: var(--sans); font-size: 12.5px; line-height: 1.5; color: var(--text); cursor: default; white-space: pre-wrap; }
+.rv-note { display: flex; gap: 10px; align-items: flex-start; }
+.rv-note span { flex: 1; }
+.rv-x { color: var(--muted); font-size: 15px; line-height: 1; padding: 0 2px; }
+.rv-x:hover { color: var(--agent); }
+.rv-draft { display: grid; gap: 6px; }
+.rv-draft .row { display: flex; justify-content: flex-end; gap: 6px; }
+.rv-draft .btn { padding: 3px 10px; font-size: 12px; }
+
+/* ---------- Compose bar (plan-24) ---------- */
+/* Pinned under the terminal, above any footer; the same strip as .pane-footer. */
+.pane-compose { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 8px 10px; border-top: 1px solid var(--line); background: var(--panel); }
+.compose-row { display: flex; gap: 6px; align-items: flex-end; min-width: 0; }
+.pane-compose textarea { flex: 1; min-width: 0; resize: none; overflow-y: auto; background: var(--bg-sunk); color: var(--text); border: 1px solid var(--line-strong); border-radius: 6px; padding: 5px 9px; font: 12.5px/1.45 var(--mono); outline: none; }
+.pane-compose textarea::placeholder { color: var(--muted); }
+.pane.agent .pane-compose textarea:focus { border-color: var(--agent); box-shadow: 0 0 0 3px var(--agent-soft); }
+.pane.shell .pane-compose textarea:focus { border-color: var(--shell); box-shadow: 0 0 0 3px var(--shell-soft); }
+.compose-send { height: 30px; flex: 0 0 auto; justify-content: center; font-size: 12.5px; }
+.compose-send.narrow { width: 30px; padding: 0; }
+.compose-icon { width: 30px; height: 30px; flex: 0 0 auto; border-radius: 6px; color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; }
+.compose-icon.close { font-size: 18px; line-height: 1; }
+.compose-icon:hover { background: var(--panel-2); color: var(--text); }
+.compose-hint { font-family: var(--mono); font-size: 12px; color: var(--warn); }

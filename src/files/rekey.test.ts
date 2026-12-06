@@ -20,6 +20,7 @@ function project(): ProjectFiles {
     file: { status: "loading" },
     editing: new Set([pathKey(`${A}\\src\\App.tsx`), pathKey(`${A}\\src\\files\\x.ts`)]),
     drafts: new Map([[pathKey(`${A}\\src\\App.tsx`), { state: null, mtime: 1, path: `${A}\\src\\App.tsx` }]]),
+    source: new Set([pathKey(`${A}\\src\\files\\icon.svg`)]),
   };
 }
 
@@ -40,6 +41,7 @@ describe("rekeyProject", () => {
     expect([...p.expanded].sort()).toEqual([pathKey(`${A}\\lib`), pathKey(`${A}\\lib\\files`)].sort());
     expect([...p.editing].sort()).toEqual([pathKey(`${A}\\lib\\App.tsx`), pathKey(`${A}\\lib\\files\\x.ts`)].sort());
     expect(p.open).toBe(`${A}\\lib\\App.tsx`);
+    expect([...p.source]).toEqual([pathKey(`${A}\\lib\\files\\icon.svg`)]);
     const draft = p.drafts.get(pathKey(`${A}\\lib\\App.tsx`));
     expect(draft).toEqual({ state: null, mtime: 1, path: `${A}\\lib\\App.tsx` });
     expect(p.file).toEqual({ status: "loading" });
@@ -71,6 +73,7 @@ describe("dropUnder", () => {
     expect(p.expanded.size).toBe(0);
     expect(p.editing.size).toBe(0);
     expect(p.drafts.size).toBe(0);
+    expect(p.source.size).toBe(0);
     expect(p.open).toBeNull();
     expect(p.file).toBeNull();
   });

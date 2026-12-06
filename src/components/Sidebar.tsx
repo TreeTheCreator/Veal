@@ -1,5 +1,5 @@
 // Pinned projects (mockup `renderSidebar`): click selects, hover `+` opens a
-// shell pane in that project (plan-17), the dot shows a live agent pane, right-click
+// shell pane in that project (plan-17), the dot shows the most urgent agent state (plan-22), right-click
 // unpins. The Settings entry is pinned to the foot.
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { Icon } from "../Icon";
@@ -9,7 +9,8 @@ import { useLayout } from "../layout/store";
 import { PANE_CAP, panes } from "../layout/tree";
 import { tilde } from "../paths";
 import { clampMenu } from "../menu";
-import { liveProjectIds, useProjects } from "../projects/store";
+import { useProjects } from "../projects/store";
+import { projectStatuses, STATUS_LABEL, useAgentStatus } from "../agents/status";
 import { useUi } from "../ui";
 import { relativeTo } from "./FilesView";
 
@@ -44,7 +45,9 @@ export function Sidebar({ onAddProject }: Props) {
   const toggleSettings = useUi((s) => s.toggleSettings);
   const showToast = useUi((s) => s.showToast);
 
-  const live = useMemo(() => liveProjectIds(tree, projects, agents), [tree, projects, agents]);
+  const statuses = useAgentStatus((s) => s.byKey);
+  // The dot: the most urgent state among the project's agent panes (plan-22).
+  const live = useMemo(() => projectStatuses(tree, projects, agents, statuses), [tree, projects, agents, statuses]);
   const atCap = panes(tree).length >= PANE_CAP;
 
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -110,7 +113,8 @@ export function Sidebar({ onAddProject }: Props) {
       </div>
       <ul className="projects">
         {projects.map((p) => {
-          const agent = live.get(p.id);
+          const lit = live.get(p.id);
+          const dotTitle = lit && (STATUS_LABEL[lit.status] ? `${lit.agent}: ${STATUS_LABEL[lit.status]}` : `${lit.agent} running`);
           // A root that is gone (plan-16) cannot spawn a shell.
           const noSpawn = atCap || p.missing;
           const spawnTitle = p.missing ? MISSING_TITLE : atCap ? `Soft cap of ${PANE_CAP} reached` : "New terminal here";
@@ -127,7 +131,7 @@ export function Sidebar({ onAddProject }: Props) {
                   <div className="name">{p.name}</div>
                   <div className={`path${p.missing ? " missing" : ""}`}>{tilde(p.path)}</div>
                 </span>
-                <span className={`dot${agent ? " live" : ""}`} title={agent ? `${agent} running` : undefined} />
+                <span className={`dot${lit ? ` live ${lit.status}` : ""}`} title={dotTitle || undefined} />
                 <span
                   className="spawn"
                   role="button"

@@ -34,6 +34,10 @@ interface SettingsState {
   closeWithAgents: CloseWithAgents;
   /** Plan-21: an agent in a pane may start, prompt and stop agents in new panes. */
   agentsMayStart: boolean;
+  /** Plan-22: a desktop notification when an agent waits for the user or finishes. */
+  notifyAgents: boolean;
+  /** Plan-24: agent panes show the compose bar unless the pane hid it. Off by default: Claude Code now pins its own prompt box. */
+  composeBar: boolean;
   /** Loads every key; returns the raw map so the caller can read `layout` too. */
   load(): Promise<Record<string, string>>;
   setTheme(theme: Theme): void;
@@ -44,6 +48,8 @@ interface SettingsState {
   setProxyBypass(bypass: string): void;
   setCloseWithAgents(choice: CloseWithAgents): void;
   setAgentsMayStart(on: boolean): void;
+  setNotifyAgents(on: boolean): void;
+  setComposeBar(on: boolean): void;
 }
 
 export const isTheme = (v: string | undefined): v is Theme => v === "system" || v === "dark" || v === "light";
@@ -76,6 +82,8 @@ export const useSettings = create<SettingsState>((set) => ({
   proxyBypass: DEFAULT_BYPASS,
   closeWithAgents: "ask",
   agentsMayStart: false,
+  notifyAgents: true,
+  composeBar: false,
 
   async load() {
     const all = await db.settingsGetAll();
@@ -96,6 +104,8 @@ export const useSettings = create<SettingsState>((set) => ({
       proxyBypass: all.proxy_bypass ?? DEFAULT_BYPASS,
       closeWithAgents: isCloseWithAgents(all.close_with_agents) ? all.close_with_agents : "ask",
       agentsMayStart: all.agents_may_start === "1",
+      notifyAgents: all.notify_agents !== "0",
+      composeBar: all.compose_bar === "1",
     });
     return all;
   },
@@ -132,6 +142,14 @@ export const useSettings = create<SettingsState>((set) => ({
   setAgentsMayStart(agentsMayStart) {
     set({ agentsMayStart });
     persist("agents_may_start", agentsMayStart ? "1" : "0");
+  },
+  setNotifyAgents(notifyAgents) {
+    set({ notifyAgents });
+    persist("notify_agents", notifyAgents ? "1" : "0");
+  },
+  setComposeBar(composeBar) {
+    set({ composeBar });
+    persist("compose_bar", composeBar ? "1" : "0");
   },
 }));
 

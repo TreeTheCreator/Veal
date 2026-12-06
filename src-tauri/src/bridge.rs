@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use veal_core::client::{self, Client, Sink, StartError};
-use veal_core::protocol::{AgentInfo, ClientMsg, DaemonMsg, ReplyBody, SessionInfo, Split, WorktreeInfo};
+use veal_core::protocol::{AgentInfo, ClientMsg, DaemonMsg, ReplyBody, SessionInfo, Split, Target, WorktreeInfo};
 use veal_core::session::OUTBOX_CAP;
 use veal_core::vlog;
 
@@ -445,6 +445,17 @@ impl Bridge {
             ReplyBody::Ok => Ok(()),
             ReplyBody::Denied { reason } => Err(format!("denied: {reason:?}")),
             other => Err(format!("unexpected reply to worktree_remove: {other:?}")),
+        }
+    }
+
+    /// The Review view's "Send to agent" (plan-23): as the user role, so the
+    /// "Agents may start agents" setting does not apply.
+    pub async fn agent_prompt(&self, key: String, text: String) -> Result<(), String> {
+        let target = Target::try_from(key)?;
+        match self.client().await?.request(ClientMsg::AgentPrompt { target, text, submit: true }).await? {
+            ReplyBody::Ok => Ok(()),
+            ReplyBody::Denied { reason } => Err(format!("denied: {reason:?}")),
+            other => Err(format!("unexpected reply to agent_prompt: {other:?}")),
         }
     }
 

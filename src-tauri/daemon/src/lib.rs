@@ -175,6 +175,7 @@ impl State {
         agents::start(Arc::clone(&self.registry), move |a| {
             let Some(state) = state.upgrade() else { return };
             if let Some(key) = state.registry.key_of(a.id) {
+                state.detected(&key, a.agent.clone());
                 state.broadcast(&DaemonMsg::Agent { key, agent: a.agent });
             }
         });
@@ -1060,6 +1061,32 @@ mod tests {
         ClientMsg::PaneRead { target: target(key), lines: None, source: ReadSource::Screen }
     }
 
+    /// plan-23: the setting gates agents prompting agents, not the user.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_may_prompt_with_the_setting_off() {
+        let state = test_state();
+        let (mut user, mut agent, _) = two_panes(&state).await;
+        let msg = || ClientMsg::AgentPrompt { target: target(K2), text: "hi".into(), submit: true };
+        assert_eq!(agent.req(msg()).await, denied(DenyReason::Disabled));
+        // Past the gate: K2 is a plain shell, so there is nothing to prompt.
+        assert!(user.req(msg()).await.unwrap_err().contains("no agent is running there"));
+        state.registry.kill_all();
+    }
+
+    /// plan-24: the prompt rate limit is for agents; the user's prompts all go through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_is_not_rate_limited_on_prompts() {
+        let state = test_state();
+        let (mut user, _agent, _) = two_panes(&state).await;
+        for i in 0..orch::PROMPTS_PER_MIN + 2 {
+            let msg = ClientMsg::AgentPrompt { target: target(K2), text: "hi".into(), submit: true };
+            // Past the limit every time: K2 is a plain shell, so nothing to prompt.
+            let err = user.req(msg).await.unwrap_err();
+            assert!(err.contains("no agent is running there"), "prompt {i}: {err}");
+        }
+        state.registry.kill_all();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_reads_its_own_pane_and_no_other() {
         let state = test_state();
@@ -1271,7 +1298,7 @@ mod tests {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = "@echo off\r\necho FAKE-AGENT [%*]\r\n:loop\r\nset \"line=\"\r\nset /p \"line=fake> \"\r\nif \"%line%\"==\"quit\" exit /b 7\r\necho got [%line%]\r\ngoto loop\r\n";
-        for kind in ["claude", "codex", "kimi"] {
+        for kind in ["claude", "codex", "gemini", "kimi"] {
             std::fs::write(bin.join(format!("{kind}.cmd")), script).unwrap();
         }
         Fake { dir }
@@ -1518,13 +1545,19 @@ mod tests {
         let (_, mode, flags, _) = started(agent.req(msg("free", "claude", Some(protocol::Level::Bypass))).await);
         assert_eq!((mode, flags.clone()), (protocol::Level::Bypass, vec!["--dangerously-skip-permissions".to_string()]));
         screen_until(&mut agent, "free", "FAKE-AGENT [--dangerously-skip-permissions --extra]").await;
+        // A hook says the lead runs at default: plan, the strictest, is still allowed.
+        assert_eq!(agent.req(ClientMsg::Hook { state: None, mode: Some(protocol::Level::Default) }).await, Ok(ReplyBody::Ok));
+        let (_, mode, flags, _) = started(agent.req(msg("reader", "claude", Some(protocol::Level::Plan))).await);
+        assert_eq!((mode, flags), (protocol::Level::Plan, vec!["--permission-mode".to_string(), "plan".into()]));
+        // A kind with no read-only flag is refused plan, not started able to edit.
+        let err = agent.req(msg("nope", "gemini", Some(protocol::Level::Plan))).await.unwrap_err();
+        assert!(err.contains("--permission-mode default"), "{err}");
         // A hook says the lead is in plan mode now: a looser child is refused.
         assert_eq!(agent.req(ClientMsg::Hook { state: None, mode: Some(protocol::Level::Plan) }).await, Ok(ReplyBody::Ok));
         assert_eq!(agent.req(msg("loose", "claude", Some(protocol::Level::AcceptEdits))).await, denied(DenyReason::Scope));
         let (_, mode, flags, _) = started(agent.req(msg("same", "claude", None)).await);
         assert_eq!((mode, flags), (protocol::Level::Plan, vec!["--permission-mode".to_string(), "plan".into()]));
-        let (_, mode, _, _) = started(agent.req(msg("strict", "claude", Some(protocol::Level::Default))).await);
-        assert_eq!(mode, protocol::Level::Default);
+        assert_eq!(agent.req(msg("asks", "claude", Some(protocol::Level::Default))).await, denied(DenyReason::Scope), "default is looser than plan");
         // Arguments cmd would read as syntax are refused.
         let bad = ClientMsg::AgentStart {
             name: protocol::Name::try_from("bad".to_string()).unwrap(),
@@ -1602,6 +1635,54 @@ mod tests {
         // The user role has no pane to hook.
         let (mut user2, _) = hello(&state, PROTOCOL).await;
         assert_eq!(user2.req(ClientMsg::Hook { state: Some(Idle), mode: None }).await, denied(DenyReason::Scope));
+        state.registry.kill_all();
+    }
+
+    /// Plan-22: an agent detection finds in a pane the user opened gets a
+    /// state from its kind's screen rules, and reads `exited` when it goes.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detected_agent_gets_a_state() {
+        use protocol::AgentStateKind::*;
+        let state = test_state();
+        let (mut user, _) = hello(&state, PROTOCOL).await;
+        let (sid, _) = opened(user.req(spawn_msg(K1)).await);
+        ready_shell(&mut user, sid).await;
+        assert!(state.agent_list(&Caller::User).is_empty(), "a plain shell has no row");
+
+        state.detected(K1, Some("claude".into()));
+        let rows = state.agent_list(&Caller::User);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind.as_deref(), Some("claude"));
+        assert!(rows[0].name.is_none());
+        let typed = |text: &str| Frame::Input { session: sid, bytes: format!("echo {text}\r").into_bytes() }.encode();
+        user.io.write_all(&typed("esc to interrupt")).await.unwrap();
+        until_state(&state, K1, Working).await;
+        user.io.write_all(&typed("Do you want to")).await.unwrap();
+        until_state(&state, K1, Blocked).await;
+
+        // Gone: the window hears `exited`, then the entry is ready for the next one.
+        state.detected(K1, None);
+        let mut saw_exit = false;
+        while let Some(f) = user.frame().await {
+            if let Frame::Control(json) = f {
+                if let Ok(DaemonMsg::AgentState { info, .. }) = protocol::parse::<DaemonMsg>(&json) {
+                    if info.key == K1 && info.state == Exited {
+                        saw_exit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_exit, "exit announced");
+        let e = state.orchestra.get(K1).unwrap();
+        assert_eq!((e.detected, e.state, e.hook), (None, Starting, None));
+        assert!(state.agent_list(&Caller::User).is_empty());
+
+        // An orchestrated session ignores detection.
+        state.orchestra.update(K1, |e| e.kind = Some("codex".into()));
+        state.detected(K1, Some("claude".into()));
+        assert_eq!(state.orchestra.get(K1).unwrap().detected, None);
         state.registry.kill_all();
     }
 

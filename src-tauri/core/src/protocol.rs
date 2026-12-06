@@ -386,15 +386,16 @@ pub enum ReadSource {
 }
 
 /// A permission level, loosest first, so a stricter one compares greater
-/// (plan-21 section 8). `default` is the strictest: it asks before every
-/// edit and command, and a kind with no plan flag falls back to it.
+/// (plan-21 section 8). `plan` is the strictest: it edits nothing until the
+/// user approves a plan, where `default` edits once the user says yes. A kind
+/// with no read-only flag cannot be started at `plan` (`perms::flags_for`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Level {
     Bypass,
     AcceptEdits,
-    Plan,
     Default,
+    Plan,
 }
 
 /// What an orchestrated agent is doing (plan-21 section 3). A kind with no
@@ -809,8 +810,8 @@ mod tests {
     #[test]
     fn levels_order_loose_to_strict() {
         assert!(Level::Bypass < Level::AcceptEdits);
-        assert!(Level::AcceptEdits < Level::Plan);
-        assert!(Level::Plan < Level::Default);
+        assert!(Level::AcceptEdits < Level::Default);
+        assert!(Level::Default < Level::Plan);
     }
 
     #[test]
