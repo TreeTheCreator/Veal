@@ -143,3 +143,27 @@ describe("the pane header pill", () => {
     expect(pillFor("working", null, 7)).toMatchObject({ status: "error", title: "Exited with code 7" });
   });
 });
+
+describe("runningAgents", () => {
+  it("lists agent panes most urgent first, with their project and task", async () => {
+    const { runningAgents } = await import("./status");
+    const tree = {
+      type: "split",
+      dir: "row",
+      weights: [1, 1, 1],
+      children: [
+        { type: "pane", id: 1, cwd: "C:/a", session: "s1" },
+        { type: "pane", id: 2, cwd: "C:/elsewhere/x", session: "s2" },
+        { type: "pane", id: 3, cwd: "C:/c", session: "s3" },
+      ],
+    } as never;
+    const projects = [{ id: 1, name: "A", path: "C:/a" }] as never;
+    const agents = new Map([[1, "claude"], [2, "codex"]]);
+    const statuses = new Map([["s1", "working" as const], ["s2", "waiting" as const]]);
+    const rows = runningAgents(tree, projects, agents, statuses, new Map([["s1", "Fix the sidebar"]]));
+    expect(rows.map((r) => [r.agent, r.where, r.status, r.task])).toEqual([
+      ["codex", "x", "waiting", null],
+      ["claude", "A", "working", "Fix the sidebar"],
+    ]);
+  });
+});

@@ -167,3 +167,44 @@ export function pillFor(status: Status | undefined, agent: string | null, exitCo
   };
   return { status, label: STATUS_LABEL[status], title: title[status] };
 }
+
+/** One row of the sidebar's agents list. */
+export interface AgentRow {
+  paneId: number;
+  session: string;
+  agent: string;
+  /** The pinned project's name, or the folder's when it isn't pinned. */
+  where: string;
+  status: Status;
+  /** From the terminal title; null when the agent hasn't named a task. */
+  task: string | null;
+}
+
+/**
+ * Every pane with an agent detected, most urgent first (layout order within
+ * a status), for the sidebar's agents list.
+ */
+export function runningAgents(
+  tree: LayoutNode | null,
+  projects: Project[],
+  agents: Map<number, string>,
+  statuses: Map<string, Status>,
+  tasks: Map<string, string>,
+): AgentRow[] {
+  const out: AgentRow[] = [];
+  for (const p of panes(tree)) {
+    const agent = agents.get(p.id);
+    if (!agent) continue;
+    const where = projectForCwd(projects, p.cwd)?.name ?? (p.cwd.split(/[\\/]/).filter(Boolean).pop() || p.cwd);
+    out.push({
+      paneId: p.id,
+      session: p.session,
+      agent,
+      where,
+      status: statuses.get(p.session) ?? "unknown",
+      task: tasks.get(p.session) ?? null,
+    });
+  }
+  const rank = (s: Status) => URGENCY.indexOf(s);
+  return out.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a.status) - rank(y.a.status) || x.i - y.i).map((x) => x.a);
+}

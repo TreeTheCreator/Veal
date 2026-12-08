@@ -19,6 +19,7 @@ import { useLayout } from "../layout/store";
 import { badgeText, useAgents } from "../agents/store";
 import { labelFor } from "../agents/events";
 import { pillFor, useAgentStatus } from "../agents/status";
+import { useTerminalTitles } from "../agents/titles";
 import { panes } from "../layout/tree";
 import { projectForCwd, useProjects } from "../projects/store";
 import { shellForSpawn, useSettings } from "../settings/store";
@@ -243,6 +244,9 @@ export function TerminalPane({ pane, agent, focused, style, onFocus, onClose }: 
       () => term.textarea?.removeEventListener("focus", onTermFocus),
       term.onScroll(updateScrolled).dispose,
       term.onWriteParsed(updateScrolled).dispose,
+      // What the agent is working on, for the sidebar's agents list.
+      term.onTitleChange((t) => useTerminalTitles.getState().set(sessionKey, t)).dispose,
+      () => useTerminalTitles.getState().forget(sessionKey),
     ];
 
     // Wire input before spawning. ConPTY's conhost opens with a cursor-position
