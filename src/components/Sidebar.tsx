@@ -10,7 +10,8 @@ import { PANE_CAP, panes } from "../layout/tree";
 import { tilde } from "../paths";
 import { clampMenu } from "../menu";
 import { useProjects } from "../projects/store";
-import { projectStatuses, STATUS_LABEL, useAgentStatus } from "../agents/status";
+import { projectStatuses, runningAgents, STATUS_LABEL, useAgentStatus, type AgentRow } from "../agents/status";
+import { useTerminalTitles } from "../agents/titles";
 import { useUi } from "../ui";
 import { relativeTo } from "./FilesView";
 
@@ -49,6 +50,17 @@ export function Sidebar({ onAddProject }: Props) {
   // The dot: the most urgent state among the project's agent panes (plan-22).
   const live = useMemo(() => projectStatuses(tree, projects, agents, statuses), [tree, projects, agents, statuses]);
   const atCap = panes(tree).length >= PANE_CAP;
+  const tasks = useTerminalTitles((s) => s.byKey);
+  const running = useMemo(
+    () => runningAgents(tree, projects, agents, statuses, tasks),
+    [tree, projects, agents, statuses, tasks],
+  );
+  const focusPane = useLayout((s) => s.focus);
+  const focusedPane = useLayout((s) => s.focused);
+  const openAgent = (a: AgentRow) => {
+    if (view !== "terminal") setView("terminal");
+    focusPane(a.paneId);
+  };
 
   const [menu, setMenu] = useState<Menu | null>(null);
   const [pending, setPending] = useState<PendingUnpin | null>(null);
@@ -111,6 +123,7 @@ export function Sidebar({ onAddProject }: Props) {
         <span>Pinned projects</span>
         <span className="count">{projects.length}</span>
       </div>
+      <div className="projects-scroll">
       <ul className="projects">
         {projects.map((p) => {
           const lit = live.get(p.id);
@@ -160,6 +173,41 @@ export function Sidebar({ onAddProject }: Props) {
       <button className="add-project" onClick={onAddProject}>
         <span className="plus">+</span>Add project
       </button>
+      </div>
+      <section className="side-agents" aria-label="Running agents">
+        <div className="side-head">
+          <span>Agents</span>
+          <span className="count">{running.length}</span>
+        </div>
+        {running.length === 0 ? (
+          <div className="agents-empty">No agents running. Start one in a terminal and it shows up here.</div>
+        ) : (
+          <ul className="agent-list">
+            {running.map((a) => {
+              const label = STATUS_LABEL[a.status] || "running";
+              return (
+                <li key={a.paneId}>
+                  <button
+                    className={`agent-row${a.paneId === focusedPane && view === "terminal" ? " active" : ""}`}
+                    onClick={() => openAgent(a)}
+                    title={`${a.agent} in ${a.where}: ${label}${a.task ? ` — ${a.task}` : ""}`}
+                  >
+                    <span className={`dot live ${a.status}`} />
+                    <span className="agent-main">
+                      <span className="agent-line">
+                        <span className="agent-name">{a.agent}</span>
+                        <span className="agent-where">{a.where}</span>
+                        <span className={`agent-state ${a.status}`}>{label}</span>
+                      </span>
+                      <span className={`agent-task${a.task ? "" : " none"}`}>{a.task ?? "No task named yet"}</span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
       <div className="side-foot">
         <button
           className={`settings-btn${view === "settings" ? " active" : ""}`}
